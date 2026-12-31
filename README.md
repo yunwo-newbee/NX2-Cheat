@@ -33,6 +33,19 @@ Standalone in-game cheat overlay for Switch 2: an Ultrahand overlay plus a kaiHE
 
 卸载：删除上面 3 个文件即可，插件停止后后续启动的游戏不再注入 `core.nso`；已启动的游戏退出即恢复。
 
+## 呼出方式与快捷键 / Hotkey
+
+NX2-Cheat 是 Ultrahand（libultrahand + nx-ovlloader）弹出层，自身不带独立热键，呼出键跟着 Ultrahand 走：
+
+1. **默认呼出**：游戏内同时按住 **ZL + ZR + 十字键下（↓ / DDOWN）** 打开 Ultrahand 菜单 → 切到 **Overlays** 页 → 选中 **NX2-Cheat 1.0.0**（`sf-cheat.ovl`）即进入 NX2-Cheat 界面。
+   - 这是 libultrahand 默认组合键 `ZL+ZR+DDOWN`；如果你的 Ultrahand 改过键，以 `SD:/config/ultrahand/config.ini` 的 `[ultrahand]` 段 `key_combo = ...` 为准（旧 Tesla 回退在 `SD:/config/tesla/config.ini` 的 `[tesla]` 段 `key_combo`）。
+   - 按了组合键没弹出 Ultrahand：确认 nx-ovlloader 正在运行、`/switch/.overlays/` 里有 `ovlmenu.ovl` 和 `sf-cheat.ovl`，刚替换文件后需重启主机或重载 HEN。
+2. **给 NX2-Cheat 绑一键直呼**：编辑 `SD:/config/ultrahand/overlays.ini`，在 `[sf-cheat.ovl]` 段写一行 `key_combo = <组合键>`，例如 `key_combo = ZL+ZR+DDOWN`。按键名用 `+` 连接，可用名称：`A` `B` `X` `Y` `L` `R` `ZL` `ZR` `LS` `RS` `PLUS` `MINUS` `DUP` `DDOWN` `DLEFT` `DRIGHT` `SL` `SR`。保存并重启主机/HEN 后，游戏内直接按这个组合键即可呼出 NX2-Cheat，不再经过 Ultrahand 的 Overlays 列表。
+3. **已呼出时**：触屏（点按/拖动滚动）或方向键/摇杆移动焦点，**A** 切换/确认，**B** 返回/关闭；关闭后回到游戏。
+4. **没运行游戏时**呼出只显示“没有运行游戏”，这是正常行为，不进游戏不会连接内存助手。
+
+> 首次安装或刚替换 `sf-cheat.ovl` 后，先重启一次主机（或重新加载 HEN）让 nx-ovlloader 重新扫描 `/switch/.overlays`，列表里才会出现 **NX2-Cheat 1.0.0**。
+
 ## 构建 / Build
 
 需要 devkitPro（devkitA64 + Switch 2 工具链）、libnx、libounce，overlay 还需要 libultrahand，插件需要 kaiHEN 1.0.0 的 `libkaihen` 源码/静态库。
@@ -47,6 +60,19 @@ Standalone in-game cheat overlay for Switch 2: an Ultrahand overlay plus a kaiHE
 - 内存区域表上限 1024、代码基址候选扫描、主模块基址定位、仅对可写/可执行地址写入（详见 `docs/SFCE_FORMAT.md`）。
 - 已知限制：`.sfce` 中依赖旧“模块序号”锚点的指针行，在内容游戏模块表变化时可能解析失败（计划下一版加入锚点重绑定）；游戏内数值扫描/监视锁定（原 CE 功能）与指针扫描尚未迁移，将在后续版本加入。
 
+## 致谢 / Credits
+
+NX2-Cheat 建立在下面这些开源项目与社区工作之上，感谢各位作者：
+
+- **libultrahand / Ultrahand Overlay**（[ppkantorski](https://github.com/ppkantorski/libultrahand)，基于 WerWolv 的 [libtesla](https://github.com/WerWolv/libtesla)）— overlay 界面框架、Switch 2 的 VI2 渲染与 `/switch/.overlays` 加载机制（GPL-2.0）。
+- **nx-ovlloader**（WerWolv 原版，ppkantorski 维护的 Ultrahand / Switch 2 分支）— 把 Ultrahand overlay 加载进游戏进程，是 NX2-Cheat 能被呼出的前提。
+- **kaiHEN 1.0.0**（kaiHEN / OunceHEN contributors）— HEN 插件接口 `henAddGameModules`、空闲 subsdk 注入与 `libkaihen` 运行时（GPL-2.0）；`/kaihen/plugins/sfcheat/sfcheat.nso` 就运行在它上面。
+- **nx2-flow fork（USB 双 main 整合版）** — 把 USB 加载适配到官方 kaiHEN 1.0.0 的 `hen/main` 与 `ro/main`，SeedFusion 发布页附带的就是这份。
+- **libnx / devkitPro（devkitA64）** — Switch homebrew 工具链与系统服务绑定。
+- **libounce**（[ouncebrew](https://github.com/ouncebrew/ounce-devkit)）— `core.nso` 的注入/链接格式与插件运行库。
+- **Atmosphère**（Atmosphère-NX 团队）— 游戏内金手指 `.txt` 文本格式与 dmnt cheat VM（`580F0000` 等操作码语义）参考实现。
+- **SeedFusion / nx2-flow** — 宿主与内容 TID 映射（借壳启动）思路；NX2-Cheat 即从 SeedFusion 内置金手指演化而来。
+
 ## 许可 / License
 
-GPL-2.0-only，见 `LICENSE`。kaiHEN 为其各自作者的作品，本项目仅作为独立插件/overlay 运行在其上。
+GPL-2.0-only，见 `LICENSE`。libultrahand、kaiHEN、Atmosphère 等为各自作者的作品，本项目仅作为独立插件/overlay 运行在其上，并遵循各自的许可。
