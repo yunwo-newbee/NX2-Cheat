@@ -1,0 +1,1700 @@
+// SeedFusion in-game cheat engine (kaiHEN 1.0.0 loose subsdk module).
+//
+// Runs inside the game process: it can reach the game's heap directly, which
+// ro:dmnt cannot map. Code patches (read-only / executable segments) go
+// through RO's KaihenRoCommand_WriteCode on the session this module attached
+// with kaihenAttachProcess.
+//
+// The standalone sf-cheat overlay only uploads the cheat text, flips the
+// enable mask and reads per-entry status; the tick loop lives here so cheats
+// keep applying while the overlay is closed.
+#include <switch/types.h>
+#include <switch/result.h>
+#include <switch/kernel/svc.h>
+#include <switch/sf/service.h>
+#include <switch/services/sm.h>
+#include <string.h>
+
+#define SF_MAGIC 0x3154414548434653ULL /* "SFCHEAT1" little-endian */
+#define SF_VERSION 2u
+#define SF_BUILD_TAG 7u /* logged by the overlay through SfOp_Diag(0xFFFE) */
+#define SF_DATA_MAX 1024u
+#define SF_TEXT_MAX 24576
+#define SF_MAX_ENTRIES 96
+#define SF_MAX_WORDS 4096
+#define SF_MAX_ROOTS 96
+#define SF_MAX_RECS 512
+#define SF_MAX_CODE_BASES 64
+/* v7: svcQueryMemory also hands back every unmapped gap; a Switch 2 game can
+ * easily have more than the old 256 blocks, which pushed the code regions out
+ * of the table and left main base = 0. Unmapped blocks are no longer stored
+ * and the mapped table is much larger. */
+#define SF_MAX_REGIONS 1024
+
+enum SfOp {
+    SfOp_None = 0,
+    SfOp_Info = 1,
+    SfOp_Query = 2,
+    SfOp_Read = 3,
+    SfOp_Write = 4,
+    SfOp_LoadBegin = 5,
+    SfOp_LoadChunk = 6,
+    SfOp_Commit = 7,
+    SfOp_SetMask = 8,
+    SfOp_Status = 9,
+    SfOp_Name = 10,
+    SfOp_Tick = 11,
+    SfOp_CodeQueue = 12,
+    SfOp_Diag = 13,
+};
+
+typedef struct SfLink {
+    u64 magic;
+    u32 version;
+    u32 beat;
+    u32 thread_error;
+    u32 attach_result;
+    u32 op;
+    u32 command_id;
+    u32 done_id;
+    u32 error;
+    u32 reserved;
+    u64 args[8];
+    u64 rets[8];
+    u8 data[SF_DATA_MAX];
+} SfLink;
+
+__attribute__((used, aligned(64))) static volatile SfLink g_Link = {
+    .magic = SF_MAGIC,
+    .version = SF_VERSION,
+};
+
+__attribute__((visibility("hidden"), aligned(16))) u8 kaihenModuleObject[0x400];
+
+extern Result nnSmInitialize(void) __asm__("_ZN2nn2sm10InitializeEv") __attribute__((weak));
+extern void nnSmFinalize(void) __asm__("_ZN2nn2sm8FinalizeEv") __attribute__((weak));
+extern Result nnSmGetServiceHandle(Handle* out, const char* name, size_t length)
+    __asm__("_ZN2nn2sm16GetServiceHandleEPNS_3svc6HandleEPKcm") __attribute__((weak));
+
+/* ------------------------------------------------------------------ */
+/* RO session (kept open: bound to the game process by AttachProcess)  */
+/* ------------------------------------------------------------------ */
+
+static Service g_Ro;
+static bool g_RoOpen = false;
+
+static Result openRo(Handle* out_session) {
+    if (!nnSmInitialize || !nnSmFinalize || !nnSmGetServiceHandle)
+        return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    Result rc = nnSmInitialize();
+    if (R_FAILED(rc))
+        return rc;
+    static const char Name[] = "ldr:ro";
+    rc = nnSmGetServiceHandle(out_session, Name, sizeof(Name) - 1);
+    nnSmFinalize();
+    return rc;
+}
+
+static u32 attachSelf(void) {
+    Handle session = INVALID_HANDLE;
+    Result rc = openRo(&session);
+    if (R_FAILED(rc))
+        return (u32)rc;
+    serviceCreate(&g_Ro, session);
+    g_RoOpen = true; /* keep it open: bound to this process */
+    const u64 pid_placeholder = 0;
+    rc = serviceDispatchIn(&g_Ro, 65019 /* KaihenRoCommand_AttachProcess */, pid_placeholder,
+        .in_send_pid = true,
+        .in_num_handles = 1,
+        .in_handles = {CUR_PROCESS_HANDLE});
+    return (u32)rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+
+static bool queryMem(u64 addr, MemoryInfo* out) {
+    u32 page = 0;
+    if (R_FAILED(svcQueryMemory(out, &page, addr)))
+        return false;
+    if (out->size == 0)
+        return false;
+    return addr >= out->addr && addr < out->addr + out->size;
+}
+
+static bool rangeFits(u64 addr, u32 n, MemoryInfo* out) {
+    if (!queryMem(addr, out))
+        return false;
+    return addr + n <= out->addr + out->size;
+}
+
+static bool memReadable(u64 addr, u32 n) {
+    if (addr < 0x10000ull)
+        return false;
+    MemoryInfo mi;
+    if (!rangeFits(addr, n, &mi))
+        return false;
+    /* Executable pages may refuse reads (prevent_code_reads): do not try. */
+    if ((mi.perm & Perm_X) && !(mi.perm & Perm_W))
+        return false;
+    return (mi.perm & Perm_R) || (mi.perm & Perm_W);
+}
+
+static bool memRead(u64 addr, u64* out, u32 bw) {
+    if (!out || (bw != 1 && bw != 2 && bw != 4 && bw != 8))
+        return false;
+    if (!memReadable(addr, bw))
+        return false;
+    const u8* p = (const u8*)addr;
+    u64 v = 0;
+    for (u32 i = 0; i < bw; i++)
+        v |= (u64)p[i] << (i * 8);
+    *out = v;
+    return true;
+}
+
+typedef struct {
+    u64 addr;
+    u64 val;
+    u32 width;
+} CodeQueueItem;
+
+static CodeQueueItem g_queue[48];
+static int g_queue_n;
+
+/* Dry-run counters: when set, memWriteRaw only classifies the target instead
+ * of writing. Used to pick the real main-module base for pointer chains. */
+static bool g_dry_run;
+static u32 g_dry_good;
+static u32 g_dry_code;
+static u32 g_dry_bad;
+
+/* Write through this process's own mapping. A target that is not writable here
+ * (a read-only or executable segment) is queued for the overlay: ro:dmnt is
+ * the documented path for publishing writes to executable memory. */
+static bool memWriteRaw(u64 addr, u64 val, u32 bw, bool* used_code) {
+    if (bw != 1 && bw != 2 && bw != 4 && bw != 8)
+        return false;
+    if (addr < 0x10000ull)
+        return false; /* never write into the null/low guard area */
+    MemoryInfo mi;
+    if (!rangeFits(addr, bw, &mi))
+        return false;
+    if (mi.type == MemType_Unmapped || mi.perm == 0)
+        return false;
+    if (g_dry_run) {
+        if (mi.perm & Perm_W)
+            g_dry_good++;
+        else if (mi.perm & (Perm_X))
+            g_dry_code++;
+        else
+            g_dry_bad++;
+        return true;
+    }
+    if (mi.perm & Perm_W) {
+        u8* d = (u8*)addr;
+        for (u32 i = 0; i < bw; i++)
+            d[i] = (u8)(val >> (i * 8));
+        return true;
+    }
+    /* Only executable (read-only code) targets go to the overlay for a
+     * ro:dmnt code write; anything else is simply a failed write. */
+    if (!(mi.perm & Perm_X))
+        return false;
+    if (g_queue_n < 48) {
+        g_queue[g_queue_n].addr = addr;
+        g_queue[g_queue_n].val = val;
+        g_queue[g_queue_n].width = bw;
+        g_queue_n++;
+        if (used_code)
+            *used_code = true;
+        return true;
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Regions / module bases                                              */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    u64 base;
+    u64 size;
+    u32 type;
+    u32 perm;
+} SfRegion;
+
+static SfRegion g_regions[SF_MAX_REGIONS];
+static int g_region_n = 0;
+static u64 g_code_bases[SF_MAX_CODE_BASES];
+static int g_code_base_n = 0;
+static u32 g_region_blocks = 0;  /* every svcQueryMemory answer, gaps included */
+static u32 g_region_truncated = 0;
+
+static void scanRegions(void) {
+    g_region_n = 0;
+    g_code_base_n = 0;
+    g_region_blocks = 0;
+    g_region_truncated = 0;
+    u64 addr = 0x1000;
+    for (int guard = 0; guard < 8192; guard++) {
+        MemoryInfo mi;
+        u32 page = 0;
+        if (R_FAILED(svcQueryMemory(&mi, &page, addr)))
+            break;
+        g_region_blocks++;
+        const u64 end = mi.addr + mi.size;
+        if (mi.size && mi.type != MemType_Unmapped) {
+            if (g_region_n < SF_MAX_REGIONS) {
+                g_regions[g_region_n].base = mi.addr;
+                g_regions[g_region_n].size = mi.size;
+                g_regions[g_region_n].type = mi.type;
+                g_regions[g_region_n].perm = mi.perm;
+                g_region_n++;
+            } else {
+                g_region_truncated = 1;
+            }
+            /* 3 = code static, 8 = module code static */
+            if ((mi.type == MemType_CodeStatic || mi.type == MemType_ModuleCodeStatic) &&
+                g_code_base_n < SF_MAX_CODE_BASES)
+                g_code_bases[g_code_base_n++] = mi.addr;
+        }
+        if (mi.size == 0) {
+            addr = (addr + 0x1000) & ~0xFFFull;
+            if (addr <= 0x1000)
+                break;
+            continue;
+        }
+        if (end <= addr)
+            break;
+        addr = end;
+        if (addr >= 0x0001000000000000ull)
+            break;
+    }
+}
+
+static bool regionReadable(u64 a) {
+    for (int i = 0; i < g_region_n; i++) {
+        const SfRegion* r = &g_regions[i];
+        if (a >= r->base && a < r->base + r->size)
+            return (r->perm & Perm_R) || (r->perm & Perm_W);
+    }
+    return false;
+}
+
+static bool regionExecutable(u64 a) {
+    for (int i = 0; i < g_region_n; i++) {
+        const SfRegion* r = &g_regions[i];
+        if (a >= r->base && a < r->base + r->size)
+            return (r->type == MemType_CodeStatic) || (r->perm & Perm_X);
+    }
+    return false;
+}
+
+static u64 regionBaseOfType(u32 type) {
+    for (int i = 0; i < g_region_n; i++) {
+        if (g_regions[i].type == type)
+            return g_regions[i].base;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cheat text parsing (Atmosphere native txt)                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    u32 start;
+    u32 count;
+    u8 supported;
+    u8 enabled;
+    u8 code_done;
+    u8 last_ok;
+    u8 kind;      /* 0 = native VM text, 1 = SFCE records */
+    u8 kind_set;
+    u16 rec_start;
+    u16 rec_n;
+    u32 ok;
+    u32 fail;
+    u64 last_addr;
+    u64 last_val;
+} SfEntry;
+
+/* Parsed SFCE record (one "W|..." line). */
+typedef struct {
+    u32 on, ptr, type, lock, noffs;
+    int mod;
+    u64 value;
+    u64 anchor_off, anchor_abs, addr;
+    u64 off[5];
+} SfSfceRec;
+
+static SfSfceRec g_recs[SF_MAX_RECS];
+static int g_rec_n;
+
+static char g_text[SF_TEXT_MAX + 1];
+static u32 g_text_len;
+static u32 g_words[SF_MAX_WORDS];
+static int g_word_n;
+static SfEntry g_entries[SF_MAX_ENTRIES];
+static int g_entry_n;
+static char g_names[SF_MAX_ENTRIES][64];
+static u64 g_main_base;
+static u64 g_heap_base;
+static bool g_committed;
+static u32 g_mask_lo, g_mask_hi;
+static u32 g_interval_ms = 200;
+static u32 g_text_crc;
+static u32 g_supported_n;
+
+static int hexVal(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool parseHexWord(const char* s, int n, u32* out) {
+    u64 v = 0;
+    int digits = 0;
+    for (int i = 0; i < n; i++) {
+        const int c = s[i];
+        const int d = hexVal(c);
+        if (d < 0)
+            return false;
+        v = (v << 4) | (u64)d;
+        if (++digits > 8)
+            return false;
+    }
+    if (!digits)
+        return false;
+    *out = (u32)v;
+    return true;
+}
+
+static bool parseHex64(const char* s, int n, u64* out) {
+    u64 v = 0;
+    int digits = 0;
+    for (int i = 0; i < n; i++) {
+        const int d = hexVal(s[i]);
+        if (d < 0)
+            return false;
+        v = (v << 4) | (u64)d;
+        if (++digits > 16)
+            return false;
+    }
+    if (!digits)
+        return false;
+    *out = v;
+    return true;
+}
+
+static bool parseDec64(const char* s, int n, u64* out, bool* negative) {
+    bool neg = false;
+    int i = 0;
+    if (i < n && (s[i] == '-' || s[i] == '+')) {
+        neg = s[i] == '-';
+        i++;
+    }
+    u64 v = 0;
+    int digits = 0;
+    for (; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+        v = v * 10 + (u64)(s[i] - '0');
+        digits++;
+    }
+    if (!digits)
+        return false;
+    *out = v;
+    if (negative)
+        *negative = neg;
+    return true;
+}
+
+static SfEntry* newEntry(const char* name, int nl) {
+    if (g_entry_n >= SF_MAX_ENTRIES)
+        return NULL;
+    SfEntry* e = &g_entries[g_entry_n];
+    memset(e, 0, sizeof(*e));
+    e->start = (u32)g_word_n;
+    e->rec_start = (u16)g_rec_n;
+    e->supported = 1;
+    char* dst = g_names[g_entry_n];
+    dst[0] = 0;
+    int k = 0;
+    for (int i = 0; i < nl && k < 63; i++) {
+        const char c = name[i];
+        dst[k++] = c;
+    }
+    dst[k] = 0;
+    g_entry_n++;
+    return e;
+}
+
+/* Accepts both formats in one buffer:
+ *   Atmosphere native txt   -> "[name]" + hex code words
+ *   SeedFusion SFCE1        -> "SFCE1" + "[name]" + "W|on|ptr|type|..."
+ * A group's kind is decided by its first content line. */
+static void parseText(u32 len) {
+    if (len > SF_TEXT_MAX)
+        len = SF_TEXT_MAX;
+    g_text[len] = 0;
+    g_text_len = len;
+    g_word_n = 0;
+    g_entry_n = 0;
+    g_rec_n = 0;
+    int cur = -1; /* current entry index */
+    u32 i = 0;
+    while (i < len && g_entry_n < SF_MAX_ENTRIES) {
+        while (i < len && (g_text[i] == ' ' || g_text[i] == '\t' || g_text[i] == '\r' || g_text[i] == '\n'))
+            i++;
+        if (i >= len)
+            break;
+        if (g_text[i] == ';' || g_text[i] == '#' ||
+            (g_text[i] == '/' && i + 1 < len && g_text[i + 1] == '/') ||
+            (g_text[i] == 'S' && i + 4 < len && !memcmp(g_text + i, "SFCE1", 5))) {
+            while (i < len && g_text[i] != '\n')
+                i++;
+            continue;
+        }
+        if (g_text[i] == '[') {
+            int nl = 0;
+            const char* nm = g_text + i + 1;
+            i++;
+            while (i < len && g_text[i] != ']' && g_text[i] != '\n') {
+                if (g_text[i] != '\r' && nl < 63)
+                    nl++;
+                i++;
+            }
+            while (i < len && g_text[i] != ']' && g_text[i] != '\n')
+                i++;
+            if (i < len && g_text[i] == ']')
+                i++;
+            const int idx = g_entry_n;
+            if (!newEntry(nm, nl))
+                break;
+            cur = idx;
+            continue;
+        }
+        if (g_text[i] == 'W' && i + 1 < len && g_text[i + 1] == '|') {
+            /* --- SFCE record line --- */
+            u32 ls = i;
+            while (i < len && g_text[i] != '\n')
+                i++;
+            u32 le = i;
+            while (le > ls && (g_text[le - 1] == '\r' || g_text[le - 1] == ' ' || g_text[le - 1] == '\t'))
+                le--;
+            const char* p = g_text + ls;
+            const char* end = g_text + le;
+            struct { const char* s; int n; } f[17];
+            int nf = 0;
+            const char* q = p;
+            while (q <= end && nf < 17) {
+                const char* r = q;
+                while (r < end && *r != '|')
+                    r++;
+                f[nf].s = q;
+                f[nf].n = (int)(r - q);
+                nf++;
+                if (r >= end)
+                    break;
+                q = r + 1;
+            }
+            if (nf < 9)
+                continue;
+            SfSfceRec rec;
+            memset(&rec, 0, sizeof(rec));
+            rec.on = (f[1].n > 0 && f[1].s[0] == '1') ? 1 : 0;
+            rec.ptr = (f[2].n > 0 && f[2].s[0] == '1') ? 1 : 0;
+            u64 tmp = 0;
+            if (!parseDec64(f[3].s, f[3].n, &tmp, NULL))
+                tmp = 0;
+            rec.type = (u32)tmp;
+            if (!parseDec64(f[4].s, f[4].n, &rec.value, NULL))
+                rec.value = 0;
+            bool neg = false;
+            if (parseDec64(f[5].s, f[5].n, &tmp, &neg))
+                rec.mod = neg ? -1 : (int)tmp;
+            else
+                rec.mod = -1;
+            if (!parseHex64(f[6].s, f[6].n, &rec.anchor_off))
+                rec.anchor_off = 0;
+            if (!parseHex64(f[7].s, f[7].n, &rec.anchor_abs))
+                rec.anchor_abs = 0;
+            if (!parseDec64(f[8].s, f[8].n, &tmp, NULL))
+                tmp = 0;
+            rec.noffs = (u32)tmp;
+            if (rec.noffs > 5)
+                rec.noffs = 5;
+            static const int offField[5] = {9, 10, 11, 12, 13};
+            for (int k = 0; k < 5; k++) {
+                if (offField[k] < nf) {
+                    if (!parseHex64(f[offField[k]].s, f[offField[k]].n, &rec.off[k]))
+                        rec.off[k] = 0;
+                }
+            }
+            if (14 < nf) {
+                if (!parseHex64(f[14].s, f[14].n, &rec.addr))
+                    rec.addr = 0;
+            }
+            const int lockField = (nf >= 17) ? 16 : (nf >= 15 ? 14 : 13);
+            if (lockField < nf && f[lockField].n == 1 && f[lockField].s[0] == '1')
+                rec.lock = 1;
+            int idx = cur;
+            if (idx < 0) {
+                const int named = (nf >= 16) ? 15 : ((nf >= 14) ? 13 : 0);
+                if (!newEntry(named ? f[named].s : "unnamed", named ? f[named].n : 7))
+                    break;
+                idx = g_entry_n - 1;
+                cur = idx;
+            }
+            SfEntry* e = &g_entries[idx];
+            if (g_rec_n < SF_MAX_RECS) {
+                g_recs[g_rec_n++] = rec;
+                e->rec_n++;
+                e->kind = 1;
+                e->kind_set = 1;
+                e->count = e->rec_n;
+                if (!rec.on)
+                    e->supported = 0; /* group with an off record is not auto-applied */
+            }
+            continue;
+        }
+        /* --- native hex code word (up to 8 digits) --- */
+        int wl = 0;
+        while (i < len && hexVal(g_text[i]) >= 0 && wl < 9) {
+            i++;
+            wl++;
+        }
+        if (wl > 0 && wl <= 8) {
+            if (cur < 0) {
+                if (!newEntry("unnamed", 7))
+                    break;
+                cur = g_entry_n - 1;
+            }
+            u32 v = 0;
+            if (parseHexWord(g_text + i - wl, wl, &v)) {
+                if (g_word_n < SF_MAX_WORDS) {
+                    g_words[g_word_n++] = v;
+                    g_entries[cur].count++;
+                    if (!g_entries[cur].kind_set) {
+                        g_entries[cur].kind = 0;
+                        g_entries[cur].kind_set = 1;
+                    }
+                }
+            }
+            /* more hex words follow on this same line (e.g. "04000000 0270A180 7904FAA9"):
+             * loop back so each one becomes its own VM word */
+            continue;
+        }
+        while (i < len && g_text[i] != '\n')
+            i++;
+    }
+    for (int k = 0; k < g_entry_n; k++) {
+        if (g_entries[k].kind == 1)
+            g_entries[k].supported = 1;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Opcode decoding (Atmosphere cheat VM subset)                        */
+/* ------------------------------------------------------------------ */
+
+enum {
+    kNvStoreStatic = 0,
+    kNvBeginCond = 1,
+    kNvEndCond = 2,
+    kNvControlLoop = 3,
+    kNvLoadRegStatic = 4,
+    kNvLoadRegMem = 5,
+    kNvStoreStaticAddr = 6,
+    kNvMathStatic = 7,
+    kNvKeypressCond = 8,
+    kNvMathReg = 9,
+    kNvStoreRegAddr = 10,
+    kNvBeginRegCond = 0xC0,
+    kNvSaveRestoreReg = 0xC1,
+    kNvSaveRestoreMask = 0xC2,
+    kNvReadWriteStaticReg = 0xC3,
+    kNvExtendedKeypress = 0xC4,
+    kNvPauseProcess = 0xFF0,
+    kNvResumeProcess = 0xFF1,
+    kNvDebugLog = 0xFFF,
+};
+
+typedef struct {
+    u32 type;
+    bool begin_cond;
+    u32 bitw, memtype, condtype, reg, otherreg, ofsreg, addrreg, strreg;
+    u32 addroffs, mode, ofstype, comptype, imm, math;
+    bool flag1, flag2, is_else, start_loop, has_imm;
+    u32 mask16;
+    u64 rel, val, keymask;
+} NvOp;
+
+static bool nvDecode(const u32* w, u32 n, u32* ip, NvOp* o) {
+    if (!w || !ip || !o)
+        return false;
+    __builtin_memset(o, 0, sizeof(*o));
+    u32 p = *ip;
+    if (p >= n)
+        return false;
+    u32 first = w[p++];
+    u32 type = (first >> 28) & 0xFu;
+    if (type >= 0xCu)
+        type = (type << 4) | ((first >> 24) & 0xFu);
+    if (type >= 0xF0u)
+        type = (type << 4) | ((first >> 20) & 0xFu);
+    o->type = type;
+    o->begin_cond = (type == kNvBeginCond || type == kNvKeypressCond ||
+                     type == kNvExtendedKeypress || type == kNvBeginRegCond);
+#define GD(dst)                        \
+    do {                               \
+        if (p >= n) return false;      \
+        (dst) = w[p++];                \
+    } while (0)
+    /* immediate of o->bitw bytes */
+    bool ok = true;
+    u32 d = 0;
+    switch (type) {
+    case kNvStoreStatic: {
+        /* Atmosphere: 0TMR00AA AAAAAAAA YYYYYYYY (YYYYYYYY)
+         *   AAAAAAAA = rel_address low dword
+         *   YYYY..   = value, read by GetNextVmInt(bit_width):
+         *              1 dword for widths 1/2/4, two dwords (hi, lo) for 8. */
+        GD(d);
+        o->bitw = (first >> 24) & 0xFu;
+        o->memtype = (first >> 20) & 0xFu;
+        o->reg = (first >> 16) & 0xFu;
+        o->rel = ((u64)(first & 0xFFu) << 32) | d;
+        u32 v1 = 0;
+        GD(v1);
+        if (o->bitw == 8) {
+            u32 v2 = 0;
+            GD(v2);
+            o->val = ((u64)v1 << 32) | v2;
+        } else {
+            o->val = v1; /* masked to bitw at use */
+        }
+        break;
+    }
+    case kNvBeginCond: {
+        /* Atmosphere: 1TMC00AA AAAAAAAA YYYYYYYY (YYYYYYYY) — same layout as
+         * StoreStatic: rel word first, then the compare value via
+         * GetNextVmInt(bit_width). */
+        GD(d);
+        o->bitw = (first >> 24) & 0xFu;
+        o->memtype = (first >> 20) & 0xFu;
+        o->condtype = (first >> 16) & 0xFu;
+        o->flag1 = ((first >> 12) & 0xFu) != 0;
+        o->ofsreg = (first >> 8) & 0xFu;
+        o->rel = ((u64)(first & 0xFFu) << 32) | d;
+        u32 v1 = 0;
+        GD(v1);
+        if (o->bitw == 8) {
+            u32 v2 = 0;
+            GD(v2);
+            o->val = ((u64)v1 << 32) | v2;
+        } else {
+            o->val = v1; /* masked to bitw at use */
+        }
+        break;
+    }
+    case kNvEndCond:
+        o->is_else = ((first >> 24) & 0xFu) == 1;
+        break;
+    case kNvControlLoop:
+        o->start_loop = ((first >> 24) & 0xFu) == 0;
+        o->reg = (first >> 16) & 0xFu;
+        if (o->start_loop)
+            GD(o->imm);
+        break;
+    case kNvLoadRegStatic: {
+        u32 hi = 0, lo = 0;
+        GD(hi);
+        GD(lo);
+        o->reg = (first >> 16) & 0xFu;
+        o->val = ((u64)hi << 32) | lo;
+        break;
+    }
+    case kNvLoadRegMem:
+        GD(d);
+        o->bitw = (first >> 24) & 0xFu;
+        o->memtype = (first >> 20) & 0xFu;
+        o->reg = (first >> 16) & 0xFu;
+        o->mode = (first >> 12) & 0xFu;
+        o->ofsreg = (first >> 8) & 0xFu;
+        o->rel = ((u64)(first & 0xFFu) << 32) | d;
+        break;
+    case kNvStoreStaticAddr: {
+        u32 hi = 0, lo = 0;
+        GD(hi);
+        GD(lo);
+        o->bitw = (first >> 24) & 0xFu;
+        o->reg = (first >> 16) & 0xFu;
+        o->flag2 = ((first >> 12) & 0xFu) != 0;
+        o->flag1 = ((first >> 8) & 0xFu) != 0;
+        o->addroffs = (first >> 4) & 0xFu;
+        o->val = ((u64)hi << 32) | lo;
+        break;
+    }
+    case kNvMathStatic:
+        o->bitw = (first >> 24) & 0xFu;
+        o->reg = (first >> 16) & 0xFu;
+        o->math = (first >> 12) & 0xFu;
+        GD(o->imm);
+        break;
+    case kNvKeypressCond:
+        o->keymask = first & 0x0FFFFFFFu;
+        break;
+    case kNvExtendedKeypress: {
+        u32 hi = 0, lo = 0;
+        GD(hi);
+        GD(lo);
+        o->keymask = ((u64)hi << 32) | lo;
+        break;
+    }
+    case kNvMathReg:
+        o->bitw = (first >> 24) & 0xFu;
+        o->math = (first >> 20) & 0xFu;
+        o->reg = (first >> 16) & 0xFu;
+        o->otherreg = (first >> 12) & 0xFu;
+        o->has_imm = ((first >> 8) & 0xFu) != 0;
+        if (o->has_imm) {
+            u32 d2 = 0;
+            GD(d2);
+            o->val = d2;
+            if (o->bitw == 8) {
+                u32 d3 = 0;
+                GD(d3);
+                o->val = ((u64)d2 << 32) | d3;
+            }
+        } else {
+            o->addrreg = (first >> 4) & 0xFu;
+        }
+        break;
+    case kNvStoreRegAddr:
+        o->bitw = (first >> 24) & 0xFu;
+        o->strreg = (first >> 20) & 0xFu;
+        o->addrreg = (first >> 16) & 0xFu;
+        o->flag1 = ((first >> 12) & 0xFu) != 0;
+        o->ofstype = (first >> 8) & 0xFu;
+        o->ofsreg = (first >> 4) & 0xFu;
+        if (o->ofstype == 2 || o->ofstype == 4 || o->ofstype == 5) {
+            GD(d);
+            o->rel = ((u64)(first & 0xFu) << 32) | d;
+            if (o->ofstype == 4 || o->ofstype == 5)
+                o->memtype = (first >> 4) & 0xFu;
+        } else if (o->ofstype == 3) {
+            o->memtype = (first >> 4) & 0xFu;
+        } else if (o->ofstype > 5) {
+            o->ofstype = 0;
+        }
+        break;
+    case kNvBeginRegCond:
+        o->bitw = (first >> 20) & 0xFu;
+        o->condtype = (first >> 16) & 0xFu;
+        o->reg = (first >> 12) & 0xFu;
+        o->comptype = (first >> 8) & 0xFu;
+        if (o->comptype == 4) {
+            u32 d2 = 0;
+            GD(d2);
+            o->val = d2;
+            if (o->bitw == 8) {
+                u32 d3 = 0;
+                GD(d3);
+                o->val = ((u64)d2 << 32) | d3;
+            }
+        } else if (o->comptype == 5) {
+            o->otherreg = (first >> 4) & 0xFu;
+        } else if (o->comptype == 0 || o->comptype == 2) {
+            GD(d);
+            if (o->comptype == 0)
+                o->memtype = (first >> 4) & 0xFu;
+            else
+                o->addrreg = (first >> 4) & 0xFu;
+            o->rel = ((u64)(first & 0xFu) << 32) | d;
+        } else if (o->comptype == 1) {
+            o->memtype = (first >> 4) & 0xFu;
+            o->ofsreg = first & 0xFu;
+        } else if (o->comptype == 3) {
+            o->addrreg = (first >> 4) & 0xFu;
+            o->ofsreg = first & 0xFu;
+        }
+        break;
+    case kNvSaveRestoreReg:
+        o->reg = (first >> 16) & 0xFu;
+        o->otherreg = (first >> 8) & 0xFu;
+        o->mode = (first >> 4) & 0xFu;
+        break;
+    case kNvSaveRestoreMask:
+        o->mode = (first >> 20) & 0xFu;
+        o->mask16 = (u32)(first & 0xFFFFu);
+        break;
+    case kNvReadWriteStaticReg:
+        o->imm = (first >> 4) & 0xFFu;
+        o->reg = first & 0xFu;
+        break;
+    case kNvPauseProcess:
+    case kNvResumeProcess:
+        break;
+    case kNvDebugLog:
+        o->bitw = (first >> 16) & 0xFu;
+        o->imm = (first >> 8) & 0xFu;
+        if (o->bitw >= 8) {
+            u32 d2 = 0;
+            GD(d2);
+            o->val = d2;
+        } else if (o->imm == 0 || o->imm == 2) {
+            GD(d);
+            o->rel = d;
+        }
+        break;
+    default:
+        ok = false;
+        break;
+    }
+#undef GD
+    if (!ok)
+        return false;
+    *ip = p;
+    return true;
+}
+
+static bool nvValidWidth(u32 bw) { return bw == 1 || bw == 2 || bw == 4 || bw == 8; }
+
+static u64 nvMaskWidth(u64 v, u32 bw) {
+    if (bw == 1) return v & 0xFFull;
+    if (bw == 2) return v & 0xFFFFull;
+    if (bw == 4) return v & 0xFFFFFFFFull;
+    return v;
+}
+
+static u64 nvBaseFor(u32 memtype) {
+    switch (memtype) {
+    case 1: return g_heap_base;
+    case 2: return g_main_base; /* alias of main: best effort */
+    case 3: return 0;
+    case 4: return 0;
+    default: return g_main_base;
+    }
+}
+
+static u64 nvAddr(u32 memtype, u64 rel) {
+    if (memtype == 4)
+        return rel;
+    return nvBaseFor(memtype) + rel;
+}
+
+static bool nvCond(u32 cond, u64 a, u64 b) {
+    switch (cond) {
+    case 1: return a > b;
+    case 2: return a >= b;
+    case 3: return a < b;
+    case 4: return a <= b;
+    case 5: return a == b;
+    case 6: return a != b;
+    default: return false;
+    }
+}
+
+static void nvSkipCond(const u32* w, u32 n, u32* ip, int* depth, bool is_if) {
+    if (*depth <= 0)
+        return;
+    const int desired = *depth - 1;
+    while (*depth > desired && *ip < n) {
+        NvOp sop;
+        if (!nvDecode(w, n, ip, &sop)) {
+            *ip = n;
+            return;
+        }
+        if (sop.begin_cond) {
+            (*depth)++;
+        } else if (sop.type == kNvEndCond) {
+            if (!sop.is_else) {
+                (*depth)--;
+            } else if (is_if && *depth - 1 == desired) {
+                break;
+            }
+        }
+    }
+}
+
+/* Run one entry. Returns false when the entry cannot be evaluated at all. */
+static void execEntry(SfEntry* ent, bool* wrote_code) {
+    u64 regs[16] = {0};
+    u32 loops[16] = {0};
+    const u32* w = g_words + ent->start;
+    const u32 n = ent->count;
+    u32 ip = 0;
+    int depth = 0;
+    int steps = 0;
+    NvOp op;
+    while (ip < n && steps++ < 8192) {
+        if (!nvDecode(w, n, &ip, &op))
+            break;
+        if (op.begin_cond)
+            depth++;
+        switch (op.type) {
+        case kNvStoreStatic: {
+            const u64 addr = nvAddr(op.memtype, op.rel + regs[op.reg & 15]);
+            const u64 val = nvMaskWidth(op.val, op.bitw);
+            if (memWriteRaw(addr, val, op.bitw, wrote_code)) {
+                ent->ok++;
+                ent->last_addr = addr;
+                ent->last_val = val;
+            } else {
+                ent->fail++;
+                ent->last_addr = addr;
+            }
+            break;
+        }
+        case kNvBeginCond: {
+            const u64 rel = op.rel + (op.flag1 ? regs[op.ofsreg & 15] : 0);
+            const u64 addr = nvAddr(op.memtype, rel);
+            u64 src = 0;
+            memRead(addr, &src, op.bitw);
+            src = nvMaskWidth(src, op.bitw);
+            const u64 cv = nvMaskWidth(op.val, op.bitw);
+            if (!nvCond(op.condtype, src, cv))
+                nvSkipCond(w, n, &ip, &depth, true);
+            break;
+        }
+        case kNvEndCond:
+            if (op.is_else)
+                nvSkipCond(w, n, &ip, &depth, false);
+            else if (depth > 0)
+                depth--;
+            break;
+        case kNvControlLoop:
+            if (op.start_loop) {
+                regs[op.reg & 15] = op.imm;
+                loops[op.reg & 15] = ip;
+            } else {
+                regs[op.reg & 15]--;
+                if (regs[op.reg & 15] != 0)
+                    ip = loops[op.reg & 15];
+            }
+            break;
+        case kNvLoadRegStatic:
+            regs[op.reg & 15] = op.val;
+            break;
+        case kNvLoadRegMem: {
+            u64 addr = 0;
+            if (op.mode == 1)
+                addr = regs[op.reg & 15] + op.rel;
+            else if (op.mode == 2)
+                addr = regs[op.ofsreg & 15] + op.rel;
+            else if (op.mode == 3)
+                addr = nvAddr(op.memtype, regs[op.ofsreg & 15] + op.rel);
+            else
+                addr = nvAddr(op.memtype, op.rel);
+            u64 v = 0;
+            if (memRead(addr, &v, op.bitw))
+                regs[op.reg & 15] = nvMaskWidth(v, op.bitw);
+            else
+                regs[op.reg & 15] = 0;
+            break;
+        }
+        case kNvStoreStaticAddr: {
+            u64 addr = regs[op.reg & 15];
+            if (op.flag1)
+                addr += regs[op.addroffs & 15];
+            if (memWriteRaw(addr, nvMaskWidth(op.val, op.bitw), op.bitw, wrote_code)) {
+                ent->ok++;
+                ent->last_addr = addr;
+                ent->last_val = nvMaskWidth(op.val, op.bitw);
+            } else {
+                ent->fail++;
+                ent->last_addr = addr;
+            }
+            if (op.flag2)
+                regs[op.reg & 15] += op.bitw;
+            break;
+        }
+        case kNvMathStatic: {
+            u64 r = regs[op.reg & 15];
+            const u64 v = op.imm;
+            switch (op.math) {
+            case 0: r += v; break;
+            case 1: r -= v; break;
+            case 2: r *= v; break;
+            case 3: r <<= (v & 63u); break;
+            case 4: r >>= (v & 63u); break;
+            default: break;
+            }
+            regs[op.reg & 15] = nvMaskWidth(r, op.bitw);
+            break;
+        }
+        case kNvMathReg: {
+            const u64 a = regs[op.otherreg & 15];
+            const u64 b = op.has_imm ? nvMaskWidth(op.val, op.bitw) : regs[op.addrreg & 15];
+            u64 res = 0;
+            switch (op.math) {
+            case 0: res = a + b; break;
+            case 1: res = a - b; break;
+            case 2: res = a * b; break;
+            case 3: res = a << (b & 63u); break;
+            case 4: res = a >> (b & 63u); break;
+            case 5: res = a & b; break;
+            case 6: res = a | b; break;
+            case 7: res = ~a; break;
+            case 8: res = a ^ b; break;
+            default: res = a; break;
+            }
+            regs[op.reg & 15] = nvMaskWidth(res, op.bitw);
+            break;
+        }
+        case kNvStoreRegAddr: {
+            const u64 v = regs[op.strreg & 15];
+            u64 addr = regs[op.addrreg & 15];
+            if (op.ofstype == 1)
+                addr += regs[op.ofsreg & 15];
+            else if (op.ofstype == 2)
+                addr += op.rel;
+            else if (op.ofstype == 3)
+                addr = nvAddr(op.memtype, regs[op.addrreg & 15]);
+            else if (op.ofstype == 4)
+                addr = nvAddr(op.memtype, op.rel);
+            else if (op.ofstype == 5)
+                addr = nvAddr(op.memtype, regs[op.addrreg & 15] + op.rel);
+            if (memWriteRaw(addr, nvMaskWidth(v, op.bitw), op.bitw, wrote_code)) {
+                ent->ok++;
+                ent->last_addr = addr;
+                ent->last_val = nvMaskWidth(v, op.bitw);
+            } else {
+                ent->fail++;
+                ent->last_addr = addr;
+            }
+            if (op.flag1)
+                regs[op.addrreg & 15] += op.bitw;
+            break;
+        }
+        case kNvBeginRegCond: {
+            const u64 src = nvMaskWidth(regs[op.reg & 15], op.bitw);
+            u64 cv = 0;
+            if (op.comptype == 4) {
+                cv = nvMaskWidth(op.val, op.bitw);
+            } else if (op.comptype == 5) {
+                cv = nvMaskWidth(regs[op.otherreg & 15], op.bitw);
+            } else {
+                u64 addr = 0;
+                if (op.comptype == 0)
+                    addr = nvAddr(op.memtype, op.rel);
+                else if (op.comptype == 1)
+                    addr = nvAddr(op.memtype, regs[op.ofsreg & 15]);
+                else if (op.comptype == 2)
+                    addr = regs[op.addrreg & 15] + op.rel;
+                else if (op.comptype == 3)
+                    addr = regs[op.addrreg & 15] + regs[op.ofsreg & 15];
+                u64 tmp = 0;
+                memRead(addr, &tmp, op.bitw);
+                cv = nvMaskWidth(tmp, op.bitw);
+            }
+            if (!nvCond(op.condtype, src, cv))
+                nvSkipCond(w, n, &ip, &depth, true);
+            break;
+        }
+        default:
+            /* Unsupported opcode slipped in: stop this entry. */
+            ip = n;
+            break;
+        }
+    }
+    ent->last_ok = ent->fail == 0 && ent->ok > 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Main (module) base selection                                        */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    u64 rel;
+    u32 bitw;
+    u8 is_load;
+} NvRoot;
+
+static NvRoot g_roots[SF_MAX_ROOTS];
+static int g_root_n;
+
+static bool opMainRel(const NvOp* op, u64* out) {
+    if (op->memtype != 0)
+        return false;
+    switch (op->type) {
+    case kNvStoreStatic:
+    case kNvBeginCond:
+        *out = op->rel;
+        return true;
+    case kNvLoadRegMem:
+        if (op->mode == 0 || op->mode == 3) {
+            *out = op->rel;
+            return true;
+        }
+        return false;
+    case kNvStoreRegAddr:
+        if (op->ofstype == 4 || op->ofstype == 5) {
+            *out = op->rel;
+            return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+static void collectRoots(void) {
+    g_root_n = 0;
+    for (int e = 0; e < g_entry_n; e++) {
+        const SfEntry* en = &g_entries[e];
+        u32 ip = 0;
+        int guard = 0;
+        while (ip < en->count && guard++ < SF_MAX_WORDS) {
+            NvOp op;
+            if (!nvDecode(g_words + en->start, en->count, &ip, &op))
+                break;
+            u64 rel = 0;
+            if (!opMainRel(&op, &rel))
+                continue;
+            bool exists = false;
+            for (int j = 0; j < g_root_n; j++) {
+                if (g_roots[j].rel == rel) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (exists || g_root_n >= SF_MAX_ROOTS)
+                continue;
+            g_roots[g_root_n].rel = rel;
+            g_roots[g_root_n].bitw = nvValidWidth(op.bitw) ? op.bitw : 4;
+            g_roots[g_root_n].is_load = (op.type == kNvLoadRegMem);
+            g_root_n++;
+        }
+    }
+}
+
+static bool looksLikePointer(u64 v) {
+    if (v < 0x1000ull || v > 0x0001000000000000ull)
+        return false;
+    if (v & 3ull)
+        return false;
+    return regionReadable(v);
+}
+
+__attribute__((unused)) static int scoreBase(u64 base, int* out_code_hits) {
+    int pv = 0, rd = 0, cx = 0;
+    for (int i = 0; i < g_root_n; i++) {
+        const u64 addr = base + g_roots[i].rel;
+        if (g_roots[i].is_load) {
+            u64 v = 0;
+            if (!memRead(addr, &v, g_roots[i].bitw))
+                continue;
+            rd++;
+            if (looksLikePointer(v))
+                pv++;
+        } else {
+            if (regionExecutable(addr))
+                cx++;
+        }
+    }
+    if (out_code_hits)
+        *out_code_hits = cx;
+    return pv * 4 + cx * 2 + rd;
+}
+
+static u32 regionTypeAt(u64 a) {
+    for (int i = 0; i < g_region_n; i++) {
+        const SfRegion* r = &g_regions[i];
+        if (a >= r->base && a < r->base + r->size)
+            return r->type;
+    }
+    return MemType_Unmapped;
+}
+
+/* Behavioural score of one candidate base: evaluate every supported native
+ * entry in dry-run mode and count where its writes would land. The correct
+ * main-module base is the one whose cheats write into writable data instead of
+ * unmapped space or somebody else's code. This keeps the engine game-agnostic
+ * (no per-title offsets or hard-coded bases). */
+static int dryScoreBase(u64 base) {
+    g_main_base = base;
+    g_dry_run = true;
+    g_dry_good = g_dry_code = g_dry_bad = 0;
+    for (int i = 0; i < g_entry_n; i++) {
+        SfEntry* e = &g_entries[i];
+        if (!e->supported || e->kind == 1)
+            continue;
+        bool wc = false;
+        execEntry(e, &wc);
+    }
+    g_dry_run = false;
+    return (int)g_dry_good * 6 + (int)g_dry_code - (int)g_dry_bad * 3;
+}
+
+/* Recorded per-candidate results, for the overlay's diagnostic log. */
+static u64 g_cand_base[SF_MAX_CODE_BASES];
+static int g_cand_score[SF_MAX_CODE_BASES];
+static int g_cand_n;
+
+static void selectMainBase(void) {
+    const u64 self = (u64)(uintptr_t)&kaihenModuleObject;
+    u64 self_base = 0;
+    for (int i = 0; i < g_region_n; i++) {
+        const SfRegion* r = &g_regions[i];
+        if (self >= r->base && self < r->base + r->size) {
+            self_base = r->base;
+            break;
+        }
+    }
+    g_heap_base = regionBaseOfType(MemType_Heap);
+
+    u64 best = 0;
+    int best_score = -1000000;
+    g_cand_n = 0;
+    for (int i = 0; i < g_code_base_n && i < 64; i++) {
+        const u64 base = g_code_bases[i];
+        if (self_base && base == self_base)
+            continue; /* our own module is never the game's main */
+        int score = dryScoreBase(base);
+        /* the game's own .text is mapped as MemType_CodeStatic */
+        if (regionTypeAt(base) == MemType_CodeStatic)
+            score += 4;
+        if (g_cand_n < SF_MAX_CODE_BASES) {
+            g_cand_base[g_cand_n] = base;
+            g_cand_score[g_cand_n] = score;
+            g_cand_n++;
+        }
+        if (score > best_score || (score == best_score && (!best || base < best))) {
+            best_score = score;
+            best = base;
+        }
+    }
+    /* keep the candidates ordered by score, highest first (insertion sort) */
+    for (int i = 1; i < g_cand_n; i++) {
+        const u64 b = g_cand_base[i];
+        const int s = g_cand_score[i];
+        int j = i - 1;
+        while (j >= 0 && g_cand_score[j] < s) {
+            g_cand_base[j + 1] = g_cand_base[j];
+            g_cand_score[j + 1] = g_cand_score[j];
+            j--;
+        }
+        g_cand_base[j + 1] = b;
+        g_cand_score[j + 1] = s;
+    }
+    if (!best)
+        best = regionBaseOfType(MemType_CodeStatic);
+    g_main_base = best;
+
+    for (int i = 0; i < g_entry_n; i++) {
+        SfEntry* e = &g_entries[i];
+        e->ok = 0;
+        e->fail = 0;
+        e->last_ok = 0;
+        e->last_addr = 0;
+        e->last_val = 0;
+    }
+}
+
+static bool entrySupported(const SfEntry* en) {
+    if (en->kind == 1)
+        return en->rec_n > 0; /* SFCE group: resolved per record at runtime */
+    u32 ip = 0;
+    int guard = 0;
+    while (ip < en->count && guard++ < SF_MAX_WORDS) {
+        NvOp op;
+        if (!nvDecode(g_words + en->start, en->count, &ip, &op))
+            return false;
+        switch (op.type) {
+        case kNvStoreStatic:
+        case kNvBeginCond:
+        case kNvEndCond:
+        case kNvControlLoop:
+        case kNvLoadRegStatic:
+        case kNvLoadRegMem:
+        case kNvStoreStaticAddr:
+        case kNvMathStatic:
+        case kNvMathReg:
+        case kNvStoreRegAddr:
+        case kNvBeginRegCond:
+        case kNvDebugLog:
+            if (!nvValidWidth(op.bitw) && op.type != kNvEndCond &&
+                op.type != kNvControlLoop && op.type != kNvLoadRegStatic &&
+                op.type != kNvMathStatic)
+                return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tick loop                                                           */
+/* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* SFCE record execution (value / pointer-chain writes)                */
+/* ------------------------------------------------------------------ */
+
+static u32 sfceWidth(u32 type) {
+    switch (type) {
+    case 2: case 7: return 1;           /* u8  / s8  */
+    case 1: case 8: return 2;           /* u16 / s16 */
+    case 3: case 0: case 6: return 4;   /* f32 / u32 / s32 */
+    case 4: case 5: case 9: return 8;   /* f64 / u64 / s64 */
+    default: return 0;
+    }
+}
+
+static u64 sfceAnchor(const SfSfceRec* r) {
+    if (r->mod >= 0 && g_main_base)
+        return g_main_base + r->anchor_off;
+    if (r->anchor_off && g_main_base && r->mod < 0)
+        return g_main_base + r->anchor_off; /* relative offset saved as abs */
+    if (r->anchor_abs)
+        return r->anchor_abs;
+    if (r->anchor_off)
+        return r->anchor_off;
+    return 0;
+}
+
+static bool sfceTarget(const SfSfceRec* r, u64* out) {
+    if (!r->ptr) {
+        u64 t = r->addr;
+        if (!t && r->anchor_off && g_main_base)
+            t = g_main_base + r->anchor_off;
+        if (!t)
+            return false;
+        *out = t;
+        return true;
+    }
+    u64 cur = 0;
+    const u64 anchor = sfceAnchor(r);
+    if (!anchor || !memRead(anchor, &cur, 8) || !cur)
+        return false;
+    for (u32 k = 0; k < r->noffs; k++) {
+        if (k + 1 < r->noffs) {
+            if (!memRead(cur + r->off[k], &cur, 8) || !cur)
+                return false;
+        } else {
+            cur += r->off[k];
+        }
+    }
+    *out = cur;
+    return cur != 0;
+}
+
+static void execSfceEntry(SfEntry* ent) {
+    u64 first_addr = 0, first_val = 0;
+    u32 ok = 0, fail = 0;
+    const int last = (int)ent->rec_start + (int)ent->rec_n;
+    for (int i = (int)ent->rec_start; i < last && i < g_rec_n; i++) {
+        const SfSfceRec* r = &g_recs[i];
+        const u32 bw = sfceWidth(r->type);
+        u64 target = 0;
+        if (!bw || !sfceTarget(r, &target)) {
+            fail++;
+            continue;
+        }
+        if (!first_addr)
+            first_addr = target;
+        if (r->lock) {
+            if (memWriteRaw(target, r->value, bw, NULL)) {
+                ok++;
+                first_val = r->value;
+            } else {
+                fail++;
+            }
+        } else {
+            u64 v = 0;
+            if (memRead(target, &v, bw)) {
+                ok++;
+                first_val = v;
+            } else {
+                fail++;
+            }
+        }
+    }
+    ent->ok = ok;
+    ent->fail = fail;
+    ent->last_ok = ok > 0 ? 1 : 0;
+    ent->last_addr = first_addr;
+    ent->last_val = first_val;
+    /* Locked records have to be rewritten by every tick; only a group without
+     * any lock record counts as finished. */
+    bool any_lock = false;
+    for (int i = (int)ent->rec_start; i < last && i < g_rec_n; i++) {
+        if (g_recs[i].lock)
+            any_lock = true;
+    }
+    ent->code_done = (ok > 0 && !any_lock) ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tick loop                                                           */
+/* ------------------------------------------------------------------ */
+
+static void tickOnce(void) {
+    if (!g_committed)
+        return;
+    for (int i = 0; i < g_entry_n; i++) {
+        SfEntry* e = &g_entries[i];
+        if (!e->enabled || !e->supported || e->code_done)
+            continue;
+        if (e->kind == 1) {
+            execSfceEntry(e);
+            continue;
+        }
+        bool wrote_code = false;
+        execEntry(e, &wrote_code);
+        if (wrote_code)
+            e->code_done = 1;
+    }
+}
+
+static void commitText(u32 len) {
+    scanRegions();
+    parseText(len);
+    g_text_crc = 2166136261u;
+    for (u32 i = 0; i < len; i++) {
+        g_text_crc ^= (u8)g_text[i];
+        g_text_crc *= 16777619u;
+    }
+    g_supported_n = 0;
+    for (int i = 0; i < g_entry_n; i++) {
+        g_entries[i].supported = entrySupported(&g_entries[i]) ? 1 : 0;
+        if (g_entries[i].supported)
+            g_supported_n++;
+    }
+    collectRoots();
+    selectMainBase();
+    g_committed = g_entry_n > 0;
+    for (int i = 0; i < g_entry_n; i++)
+        g_entries[i].enabled = 0; /* every launch starts OFF */
+    g_mask_lo = g_mask_hi = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Command dispatch                                                    */
+/* ------------------------------------------------------------------ */
+
+static void runOp(void) {
+    const u32 op = g_Link.op;
+    const u64 a0 = g_Link.args[0], a1 = g_Link.args[1], a2 = g_Link.args[2];
+    u32 err = 0;
+    g_Link.rets[0] = g_Link.rets[1] = g_Link.rets[2] = 0;
+    g_Link.rets[3] = g_Link.rets[4] = 0;
+    g_Link.rets[5] = g_Link.rets[6] = g_Link.rets[7] = 0;
+    switch (op) {
+    case SfOp_Info:
+        g_Link.rets[0] = SF_VERSION;
+        g_Link.rets[1] = (u64)g_entry_n;
+        g_Link.rets[2] = (u64)g_text_crc;
+        g_Link.rets[3] = g_main_base;
+        g_Link.rets[4] = g_heap_base;
+        /* per-launch session token: ASLR moves our data, so the overlay can
+         * tell "same game session" from "game was restarted" */
+        g_Link.rets[5] = (u64)(uintptr_t)&g_entries;
+        g_Link.rets[6] = (u64)g_supported_n;
+        g_Link.rets[7] = (u64)g_committed;
+        break;
+    case SfOp_Query: {
+        MemoryInfo mi;
+        u32 page = 0;
+        err = (u32)svcQueryMemory(&mi, &page, a0);
+        g_Link.rets[0] = mi.addr;
+        g_Link.rets[1] = mi.size;
+        g_Link.rets[2] = mi.type;
+        g_Link.rets[3] = mi.perm;
+        break;
+    }
+    case SfOp_Read:
+        if (a1 > SF_DATA_MAX) {
+            err = 0xE0000001u;
+        } else {
+            volatile u8* d = (volatile u8*)g_Link.data;
+            const volatile u8* s = (const volatile u8*)(uintptr_t)a0;
+            for (u64 i = 0; i < a1; i++)
+                d[i] = s[i];
+            g_Link.rets[0] = a1;
+        }
+        break;
+    case SfOp_Write:
+        if (a1 > SF_DATA_MAX) {
+            err = 0xE0000001u;
+        } else {
+            volatile u8* d = (volatile u8*)(uintptr_t)a0;
+            for (u64 i = 0; i < a1; i++)
+                d[i] = g_Link.data[i];
+            g_Link.rets[0] = a1;
+        }
+        break;
+    case SfOp_LoadBegin:
+        __builtin_memset(g_text, 0, sizeof(g_text));
+        g_text_len = 0;
+        g_committed = false;
+        g_entry_n = 0;
+        g_word_n = 0;
+        break;
+    case SfOp_LoadChunk: {
+        const u64 off = a0;
+        u64 len = a1;
+        if (len > SF_DATA_MAX) len = SF_DATA_MAX;
+        if (off > SF_TEXT_MAX) {
+            err = 0xE0000002u;
+            break;
+        }
+        if (off + len > SF_TEXT_MAX) len = SF_TEXT_MAX - off;
+        for (u64 i = 0; i < len; i++)
+            g_text[off + i] = (char)g_Link.data[i];
+        if (off + len > g_text_len)
+            g_text_len = (u32)(off + len);
+        g_Link.rets[0] = g_text_len;
+        break;
+    }
+    case SfOp_Commit:
+        commitText(a0 ? (u32)a0 : g_text_len);
+        g_Link.rets[0] = (u64)g_entry_n;
+        g_Link.rets[1] = (u64)g_root_n;
+        g_Link.rets[2] = g_main_base;
+        g_Link.rets[3] = g_heap_base;
+        {
+            u64 sup = 0;
+            for (int i = 0; i < g_entry_n; i++)
+                if (g_entries[i].supported)
+                    sup++;
+            g_Link.rets[4] = sup;
+        }
+        break;
+    case SfOp_SetMask:
+        g_mask_lo = (u32)a0;
+        g_mask_hi = (u32)a1;
+        if (a2)
+            g_interval_ms = (u32)a2;
+        g_queue_n = 0;
+        for (int i = 0; i < g_entry_n; i++) {
+            const bool on = i < 32 ? ((g_mask_lo >> i) & 1u) : ((g_mask_hi >> (i - 32)) & 1u);
+            g_entries[i].enabled = on ? 1 : 0;
+            if (on) {
+                g_entries[i].code_done = 0;
+                g_entries[i].ok = 0;
+                g_entries[i].fail = 0;
+            }
+        }
+        g_Link.rets[0] = 1;
+        break;
+    case SfOp_CodeQueue: {
+        const u64 idx = a0;
+        g_Link.rets[0] = (u64)g_queue_n;
+        if (idx < (u64)g_queue_n) {
+            g_Link.rets[1] = g_queue[idx].addr;
+            g_Link.rets[2] = g_queue[idx].val;
+            g_Link.rets[3] = g_queue[idx].width;
+        }
+        break;
+    }
+    case SfOp_Status: {
+        const u64 idx = a0;
+        if (idx >= (u64)g_entry_n) {
+            err = 0xE0000003u;
+            break;
+        }
+        const SfEntry* e = &g_entries[idx];
+        u64 flags = 0;
+        if (e->enabled) flags |= 1;
+        if (e->supported) flags |= 2;
+        if (e->last_ok) flags |= 4;
+        if (e->code_done) flags |= 8;
+        g_Link.rets[0] = flags;
+        g_Link.rets[1] = e->ok;
+        g_Link.rets[2] = e->fail;
+        g_Link.rets[3] = e->last_addr;
+        g_Link.rets[4] = e->last_val;
+        g_Link.rets[5] = e->count;
+        break;
+    }
+    case SfOp_Name: {
+        const u64 idx = a0;
+        if (idx >= (u64)g_entry_n) {
+            err = 0xE0000003u;
+            break;
+        }
+        int n = 0;
+        while (g_names[idx][n] && n < (int)SF_DATA_MAX - 1) {
+            g_Link.data[n] = (u8)g_names[idx][n];
+            n++;
+        }
+        g_Link.data[n] = 0;
+        g_Link.rets[0] = (u64)n;
+        break;
+    }
+    case SfOp_Diag: {
+        const u64 idx = a0;
+        if (idx == 0xFFFEull) {
+            g_Link.rets[0] = (u64)SF_BUILD_TAG;
+            break;
+        }
+        if (idx == 0xFFFFull) {
+            g_Link.rets[0] = (u64)g_cand_n;
+            g_Link.rets[1] = (u64)g_root_n;
+            g_Link.rets[2] = (u64)g_region_n;
+            g_Link.rets[3] = (u64)g_code_base_n;
+            g_Link.rets[4] = (u64)g_region_blocks;
+            g_Link.rets[5] = (u64)g_region_truncated;
+            g_Link.rets[6] = g_main_base;
+            g_Link.rets[7] = g_heap_base;
+            break;
+        }
+        if (idx >= (u64)g_cand_n) {
+            err = 0xE0000003u;
+            break;
+        }
+        g_Link.rets[0] = g_cand_base[idx];
+        g_Link.rets[1] = (u64)(s64)g_cand_score[idx];
+        g_Link.rets[2] = (u64)regionTypeAt(g_cand_base[idx]);
+        g_Link.rets[3] = regionBaseOfType(MemType_Heap);
+        break;
+    }
+    case SfOp_Tick:
+        tickOnce();
+        g_Link.rets[0] = 1;
+        break;
+    default:
+        err = 0xE0000004u;
+        break;
+    }
+    g_Link.error = err;
+}
+
+static u8 g_Stack[0x8000] __attribute__((aligned(16)));
+
+static void worker(void* arg) {
+    (void)arg;
+    u64 last_tick = svcGetSystemTick();
+    const u64 ms_ticks = 19200ull; /* 19.2 MHz */
+    for (;;) {
+        const u32 id = __atomic_load_n(&g_Link.command_id, __ATOMIC_ACQUIRE);
+        if (id != __atomic_load_n(&g_Link.done_id, __ATOMIC_RELAXED)) {
+            runOp();
+            __atomic_store_n(&g_Link.done_id, id, __ATOMIC_RELEASE);
+        }
+        __atomic_add_fetch(&g_Link.beat, 1, __ATOMIC_RELAXED);
+        const u64 now = svcGetSystemTick();
+        if (g_committed && (now - last_tick) >= (g_interval_ms * ms_ticks)) {
+            last_tick = now;
+            tickOnce();
+        }
+        svcSleepThread(1000000);
+    }
+}
+
+__attribute__((visibility("hidden"))) void SfHelperInit(void) {
+    g_Link.attach_result = attachSelf();
+    Handle th;
+    const Result rc = svcCreateThread(&th, worker, NULL, g_Stack + sizeof(g_Stack), 0x2C, -2);
+    g_Link.thread_error = (u32)rc;
+    if (R_SUCCEEDED(rc))
+        svcStartThread(th);
+}
