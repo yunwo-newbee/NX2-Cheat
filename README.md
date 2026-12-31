@@ -31,6 +31,14 @@ NX2-Cheat supports two kinds of cheat files loaded directly from the SD card, pl
 - On the first open after upgrading, missing `ce-slot*.sfce` / `*.txt` files from the old `/switch/seedswap/cheats/<Content TID>/` folder are copied into `/switch/sfcheat/cheats/<Content TID>/` (the old files stay as they are), so groups that used to disappear come back alongside new ones.
 - **Cheat list → Adjust cheat values** lists only CE value entries (`SFCE` `W` records) that have a number to edit: native code cheats and plain on/off switches (lock HP, god mode, infinite ammo, …) are not shown. From there you can **Set value and lock…**, **Rename…** or **Delete** an entry, or convert a code cheat with a resolvable address into an adjustable value entry.
 - Both on-screen keyboards (numeric and name) draw their own centred header and key grid inside the content area.
+## Quick pointer guide
+
+1. **Search the address** — *Cheat Engine* → pick the data type → **First scan (enter value)** with the current in-game number, change the value in game, then **Rescan** (equal / increased / decreased …) until only a few candidates are left.
+2. **Find the pointer** — open a candidate → **Pointer scan for this address**; in *Pointer scan* tap **Start pointer scan**, then **View last pointer chain result**. When the game is still running you can also watch the address directly first.
+3. **Add a watch** — pick a chain and use **Add watch (no lock)** or **Add watch and lock current value** (pointer chains are usually added from the chain result page).
+4. **Restart the game** — come back to the title screen and re-enter the game; raw addresses go stale, while a valid pointer chain resolves again.
+5. **Clean up in Watch & Lock** — broken entries are shown in red: tap **Delete all broken entries (N)**; duplicated addresses: tap **Clean duplicate watches (N)**.
+6. **Move it into the cheat list** — open the surviving pointer watch → **Add to cheat list…** → name it on the keyboard. It is appended to `ce-slot1.sfce` as a `[Name]` group and loaded on, so it is available right away in the cheat list page.
 ## Layout
 
 | SD card path | Purpose |
