@@ -17,24 +17,19 @@
 
 #define SF_MAGIC 0x3154414548434653ULL /* "SFCHEAT1" little-endian */
 #define SF_VERSION 2u
-#define SF_BUILD_TAG 8u /* logged by the overlay through SfOp_Diag(0xFFFE) */
+#define SF_BUILD_TAG 7u /* logged by the overlay through SfOp_Diag(0xFFFE) */
 #define SF_DATA_MAX 1024u
 #define SF_TEXT_MAX 24576
 #define SF_MAX_ENTRIES 96
 #define SF_MAX_WORDS 4096
 #define SF_MAX_ROOTS 96
 #define SF_MAX_RECS 512
-#define SF_MAX_CODE_BASES 128
+#define SF_MAX_CODE_BASES 64
 /* v7: svcQueryMemory also hands back every unmapped gap; a Switch 2 game can
  * easily have more than the old 256 blocks, which pushed the code regions out
  * of the table and left main base = 0. Unmapped blocks are no longer stored
- * and the mapped table is much larger.
- * v8: 1024 mapped regions / 8192 query steps were still hitting the ceiling
- * (diag: regions=1024 blocks=8192 trunc=1), so raise both again. */
-#define SF_MAX_REGIONS 4096
-#define SF_QUERY_GUARD 32768
-#define SF_MAX_SCAN 8192
-#define SF_MAX_WATCH 32
+ * and the mapped table is much larger. */
+#define SF_MAX_REGIONS 1024
 
 enum SfOp {
     SfOp_None = 0,
@@ -51,17 +46,6 @@ enum SfOp {
     SfOp_Tick = 11,
     SfOp_CodeQueue = 12,
     SfOp_Diag = 13,
-    /* v8: Cheat Engine (scan / watch / lock) */
-    SfOp_ScanFirst = 14,
-    SfOp_ScanNext = 15,
-    SfOp_ScanGet = 16,
-    SfOp_MemRead = 17,
-    SfOp_MemWrite = 18,
-    SfOp_WatchList = 19,
-    SfOp_WatchAdd = 20,
-    SfOp_WatchSet = 21,
-    SfOp_WatchDel = 22,
-    SfOp_WatchClear = 23,
 };
 
 typedef struct SfLink {
@@ -253,7 +237,7 @@ static void scanRegions(void) {
     g_region_blocks = 0;
     g_region_truncated = 0;
     u64 addr = 0x1000;
-    for (int guard = 0; guard < SF_QUERY_GUARD; guard++) {
+    for (int guard = 0; guard < 8192; guard++) {
         MemoryInfo mi;
         u32 page = 0;
         if (R_FAILED(svcQueryMemory(&mi, &page, addr)))
@@ -343,15 +327,6 @@ typedef struct {
     u64 value;
     u64 anchor_off, anchor_abs, addr;
     u64 off[5];
-    /* v8: lazy anchor rebind state (not part of the file format) */
-    u8 rb_state; /* 0 = not started, 1 = scanning, 2 = finished */
-    u8 rb_pad[3];
-    u32 rb_region;
-    u64 rb_cursor;
-    u64 rb_slot;
-    u32 rb_cand_cnt;
-    u32 rb_hits;
-    u64 rb_cand_slot;
 } SfSfceRec;
 
 static SfSfceRec g_recs[SF_MAX_RECS];
@@ -1276,7 +1251,7 @@ static void selectMainBase(void) {
     u64 best = 0;
     int best_score = -1000000;
     g_cand_n = 0;
-    for (int i = 0; i < g_code_base_n && i < SF_MAX_CODE_BASES; i++) {
+    for (int i = 0; i < g_code_base_n && i < 64; i++) {
         const u64 base = g_code_bases[i];
         if (self_base && base == self_base)
             continue; /* our own module is never the game's main */
@@ -1373,98 +1348,18 @@ static u32 sfceWidth(u32 type) {
     }
 }
 
-/* Fast direct memory access, validated against our own region table instead
- * of one svcQueryMemory syscall per read (needed when scanning memory). */
-static const SfRegion* regionFor(u64 addr, u64 len) {
-    if (!addr || addr + len < addr)
-        return NULL;
-    for (int i = 0; i < g_region_n; i++) {
-        const SfRegion* r = &g_regions[i];
-        if (addr >= r->base && addr + len <= r->base + r->size)
-            return r;
-    }
-    return NULL;
+static u64 sfceAnchor(const SfSfceRec* r) {
+    if (r->mod >= 0 && g_main_base)
+        return g_main_base + r->anchor_off;
+    if (r->anchor_off && g_main_base && r->mod < 0)
+        return g_main_base + r->anchor_off; /* relative offset saved as abs */
+    if (r->anchor_abs)
+        return r->anchor_abs;
+    if (r->anchor_off)
+        return r->anchor_off;
+    return 0;
 }
 
-static bool fastReadU64(u64 addr, u64* out) {
-    if (!out)
-        return false;
-    const SfRegion* r = regionFor(addr, 8);
-    if (!r)
-        return false;
-    if (!(r->perm & Perm_R) && !(r->perm & Perm_W))
-        return false;
-    if ((r->perm & Perm_X) && !(r->perm & Perm_W))
-        return false; /* executable pages may refuse reads */
-    __builtin_memcpy(out, (const void*)(uintptr_t)addr, 8);
-    return true;
-}
-
-static bool fastReadVal(u64 addr, u32 bw, u64* out) {
-    if (!out || (bw != 1 && bw != 2 && bw != 4 && bw != 8))
-        return false;
-    const SfRegion* r = regionFor(addr, bw);
-    if (!r)
-        return false;
-    if (!(r->perm & Perm_R) && !(r->perm & Perm_W))
-        return false;
-    if ((r->perm & Perm_X) && !(r->perm & Perm_W))
-        return false;
-    const volatile u8* p = (const volatile u8*)(uintptr_t)addr;
-    u64 v = 0;
-    for (u32 i = 0; i < bw; i++)
-        v |= (u64)p[i] << (i * 8);
-    *out = v;
-    return true;
-}
-
-static bool fastWritable(u64 addr, u32 bw) {
-    const SfRegion* r = regionFor(addr, bw);
-    if (!r)
-        return false;
-    if (r->type == MemType_Unmapped || (r->perm & Perm_X))
-        return false;
-    return (r->perm & Perm_W) != 0;
-}
-
-static u64 widthMask(u32 bw) {
-    if (bw == 1) return 0xFFull;
-    if (bw == 2) return 0xFFFFull;
-    if (bw == 4) return 0xFFFFFFFFull;
-    return ~0ull;
-}
-
-/* Walk a saved pointer chain starting from one anchor slot. */
-static bool chainFrom(const SfSfceRec* r, u64 anchor, u64* out) {
-    if (!anchor || r->noffs < 1 || r->noffs > 5)
-        return false;
-    u64 cur = 0;
-    if (!fastReadU64(anchor, &cur) || !cur)
-        return false;
-    for (u32 k = 0; k < r->noffs; k++) {
-        if (k + 1 < r->noffs) {
-            u64 nv = 0;
-            const u64 slot = cur + r->off[k];
-            if (slot < cur || !fastReadU64(slot, &nv) || !nv)
-                return false;
-            cur = nv;
-        } else {
-            cur += r->off[k];
-        }
-    }
-    if (cur < 0x10000ull)
-        return false;
-    const u32 bw = sfceWidth(r->type);
-    if (!bw || !fastWritable(cur, bw))
-        return false;
-    *out = cur;
-    return true;
-}
-
-/* v8: a saved pointer row keeps the module index + offset of the session that
- * saved it. Module layout/order changes between launches, so try every module
- * base with the saved offset, then a lazily rescanned slot (below), before
- * giving up. This is fully game-agnostic. */
 static bool sfceTarget(const SfSfceRec* r, u64* out) {
     if (!r->ptr) {
         u64 t = r->addr;
@@ -1475,131 +1370,20 @@ static bool sfceTarget(const SfSfceRec* r, u64* out) {
         *out = t;
         return true;
     }
-    u64 t = 0;
-    if (r->rb_state == 2 && r->rb_slot && chainFrom(r, r->rb_slot, &t)) {
-        *out = t;
-        return true;
-    }
-    if (r->anchor_off && g_main_base && chainFrom(r, g_main_base + r->anchor_off, &t)) {
-        *out = t;
-        return true;
-    }
-    if (r->anchor_off) {
-        for (int i = 0; i < g_code_base_n; i++) {
-            const u64 b = g_code_bases[i];
-            if (!b || b == g_main_base)
-                continue;
-            if (chainFrom(r, b + r->anchor_off, &t)) {
-                *out = t;
-                return true;
-            }
-        }
-    }
-    if (r->anchor_abs && chainFrom(r, r->anchor_abs, &t)) {
-        *out = t;
-        return true;
-    }
-    return false;
-}
-
-/* Structural check used by the rebind scan: the slot's pointer chain must walk
- * through readable memory and end in a writable data cell of the record width. */
-static bool rebindChainVal(const SfSfceRec* r, u64 slot, u64* out_val) {
     u64 cur = 0;
-    if (!fastReadU64(slot, &cur) || !cur || (cur & 3ull))
+    const u64 anchor = sfceAnchor(r);
+    if (!anchor || !memRead(anchor, &cur, 8) || !cur)
         return false;
     for (u32 k = 0; k < r->noffs; k++) {
         if (k + 1 < r->noffs) {
-            u64 nv = 0;
-            const u64 next = cur + r->off[k];
-            if (next < cur || !fastReadU64(next, &nv) || !nv || (nv & 3ull))
+            if (!memRead(cur + r->off[k], &cur, 8) || !cur)
                 return false;
-            cur = nv;
         } else {
             cur += r->off[k];
         }
     }
-    if (cur < 0x10000ull)
-        return false;
-    const u32 bw = sfceWidth(r->type);
-    if (!bw || !fastWritable(cur, bw))
-        return false;
-    u64 v = 0;
-    if (!fastReadVal(cur, bw, &v))
-        return false;
-    if (out_val)
-        *out_val = v;
-    return true;
-}
-
-#define SF_REBIND_BUDGET (16u * 1024u * 1024u)
-
-static void rebindStep(SfSfceRec* r) {
-    if (r->rb_state == 2)
-        return;
-    if (!r->ptr || r->noffs < 1 || r->noffs > 5) {
-        r->rb_state = 2;
-        return;
-    }
-    if (r->rb_state == 0) {
-        r->rb_state = 1;
-        r->rb_region = 0;
-        r->rb_cursor = 0;
-        r->rb_slot = 0;
-        r->rb_cand_slot = 0;
-        r->rb_cand_cnt = 0;
-        r->rb_hits = 0;
-    }
-    const u64 self = (u64)(uintptr_t)&kaihenModuleObject;
-    const u32 bw = sfceWidth(r->type);
-    const u64 want = r->value & widthMask(bw);
-    u64 budget = SF_REBIND_BUDGET;
-    while (budget >= 8) {
-        if (r->rb_region >= (u32)g_region_n) {
-            /* finished: exact-value hit wins, else a unique structural chain */
-            if (!r->rb_slot && r->rb_cand_cnt == 1)
-                r->rb_slot = r->rb_cand_slot;
-            r->rb_state = 2;
-            return;
-        }
-        const SfRegion* reg = &g_regions[r->rb_region];
-        const u64 rbase = reg->base;
-        const u64 rend = reg->base + reg->size;
-        if (r->rb_cursor < rbase)
-            r->rb_cursor = rbase;
-        if (r->rb_cursor >= rend) {
-            r->rb_region++;
-            r->rb_cursor = 0;
-            continue;
-        }
-        if (!(reg->perm & Perm_R) || !(reg->perm & Perm_W) || (reg->perm & Perm_X) ||
-            (self >= rbase && self < rend)) {
-            r->rb_region++;
-            r->rb_cursor = 0;
-            continue;
-        }
-        u64 cur = (r->rb_cursor + 7) & ~7ull;
-        while (cur + 8 <= rend && budget >= 8) {
-            const u64 v = *(const volatile u64*)(uintptr_t)cur;
-            if (v && !(v & 3ull) && v < 0x0001000000000000ull) {
-                u64 val = 0;
-                if (rebindChainVal(r, cur, &val)) {
-                    if (r->value != 0 && (val & widthMask(bw)) == want) {
-                        r->rb_hits++;
-                        r->rb_slot = cur;
-                        r->rb_state = 2;
-                        return;
-                    }
-                    r->rb_cand_cnt++;
-                    if (r->rb_cand_cnt == 1)
-                        r->rb_cand_slot = cur;
-                }
-            }
-            cur += 8;
-            budget -= 8;
-        }
-        r->rb_cursor = cur;
-    }
+    *out = cur;
+    return cur != 0;
 }
 
 static void execSfceEntry(SfEntry* ent) {
@@ -1607,20 +1391,10 @@ static void execSfceEntry(SfEntry* ent) {
     u32 ok = 0, fail = 0;
     const int last = (int)ent->rec_start + (int)ent->rec_n;
     for (int i = (int)ent->rec_start; i < last && i < g_rec_n; i++) {
-        SfSfceRec* r = &g_recs[i];
+        const SfSfceRec* r = &g_recs[i];
         const u32 bw = sfceWidth(r->type);
         u64 target = 0;
-        bool chain_ok = bw && sfceTarget(r, &target);
-        if (bw && !chain_ok) {
-            if (r->rb_state != 2) {
-                rebindStep(r);
-                if (r->rb_state == 2)
-                    chain_ok = sfceTarget(r, &target);
-            }
-        } else if (chain_ok && r->rb_state == 1) {
-            r->rb_state = 2; /* resolved directly: stop any pending scan */
-        }
-        if (!chain_ok) {
+        if (!bw || !sfceTarget(r, &target)) {
             fail++;
             continue;
         }
@@ -1656,130 +1430,6 @@ static void execSfceEntry(SfEntry* ent) {
             any_lock = true;
     }
     ent->code_done = (ok > 0 && !any_lock) ? 1 : 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* v8 Cheat Engine: memory scan + watch/lock table                     */
-/* ------------------------------------------------------------------ */
-
-typedef struct {
-    u64 addr;
-    u64 val; /* value seen when the hit was recorded (for changed/unchanged) */
-} SfScanHit;
-
-typedef struct {
-    u8 used, width, is_float, lock, on;
-    u64 addr, value;
-    char name[48];
-} SfWatch;
-
-static SfScanHit g_scan[SF_MAX_SCAN];
-static int g_scan_n;
-static u32 g_scan_width;
-static u8 g_scan_is_float;
-static SfWatch g_watch[SF_MAX_WATCH];
-
-static float f32FromBits(u64 v) {
-    union { u32 u; float f; } x;
-    x.u = (u32)v;
-    return x.f;
-}
-
-static double f64FromBits(u64 v) {
-    union { u64 u; double d; } x;
-    x.u = v;
-    return x.d;
-}
-
-static int scanCmp(u32 width, u8 is_float, u64 a, u64 b) {
-    if (is_float && width == 4) {
-        const float fa = f32FromBits(a), fb = f32FromBits(b);
-        return fa < fb ? -1 : (fa > fb ? 1 : 0);
-    }
-    if (is_float && width == 8) {
-        const double da = f64FromBits(a), db = f64FromBits(b);
-        return da < db ? -1 : (da > db ? 1 : 0);
-    }
-    const u64 m = widthMask(width);
-    a &= m;
-    b &= m;
-    return a < b ? -1 : (a > b ? 1 : 0);
-}
-
-static bool scanMatch(u32 width, u8 is_float, u32 cmp, u64 oldv, u64 newv, u64 want) {
-    const int c = scanCmp(width, is_float, newv, want);
-    switch (cmp) {
-    case 0: return c == 0; /* equal */
-    case 1: return c != 0; /* not equal */
-    case 2: return c > 0;  /* greater */
-    case 3: return c < 0;  /* less */
-    case 4: return c >= 0; /* greater or equal */
-    case 5: return c <= 0; /* less or equal */
-    case 6: return newv != oldv; /* changed */
-    case 7: return newv == oldv; /* unchanged */
-    default: return false;
-    }
-}
-
-static u32 doScanFirst(u32 width, u64 value, u8 is_float) {
-    g_scan_n = 0;
-    g_scan_width = width;
-    g_scan_is_float = is_float;
-    if (width != 1 && width != 2 && width != 4 && width != 8)
-        return 0;
-    if (is_float && width != 4 && width != 8)
-        return 0;
-    const u64 self = (u64)(uintptr_t)&kaihenModuleObject;
-    for (int i = 0; i < g_region_n && g_scan_n < SF_MAX_SCAN; i++) {
-        const SfRegion* reg = &g_regions[i];
-        if (reg->type == MemType_Unmapped)
-            continue;
-        if (!(reg->perm & Perm_W) || !(reg->perm & Perm_R) || (reg->perm & Perm_X))
-            continue;
-        if (self >= reg->base && self < reg->base + reg->size)
-            continue; /* never scan our own module */
-        const u64 end = reg->base + reg->size;
-        u64 cur = (reg->base + width - 1) & ~(u64)(width - 1);
-        for (; cur + width <= end && g_scan_n < SF_MAX_SCAN; cur += width) {
-            const volatile u8* p = (const volatile u8*)(uintptr_t)cur;
-            u64 v = 0;
-            for (u32 b = 0; b < width; b++)
-                v |= (u64)p[b] << (b * 8);
-            if (scanMatch(width, is_float, 0, v, v, value)) {
-                g_scan[g_scan_n].addr = cur;
-                g_scan[g_scan_n].val = v;
-                g_scan_n++;
-            }
-        }
-    }
-    return (u32)g_scan_n;
-}
-
-static u32 doScanNext(u32 width, u64 value, u8 is_float, u32 cmp) {
-    if (width != g_scan_width || is_float != g_scan_is_float)
-        return (u32)g_scan_n; /* type changed without a fresh scan: keep list */
-    int out = 0;
-    for (int i = 0; i < g_scan_n; i++) {
-        u64 nv = 0;
-        if (!fastReadVal(g_scan[i].addr, width, &nv))
-            continue;
-        if (scanMatch(width, is_float, cmp, g_scan[i].val, nv, value)) {
-            g_scan[out].addr = g_scan[i].addr;
-            g_scan[out].val = nv;
-            out++;
-        }
-    }
-    g_scan_n = out;
-    return (u32)g_scan_n;
-}
-
-static void tickWatches(void) {
-    for (int i = 0; i < SF_MAX_WATCH; i++) {
-        SfWatch* w = &g_watch[i];
-        if (!w->used || !w->on || !w->lock)
-            continue;
-        memWriteRaw(w->addr, w->value, w->width, NULL);
-    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1833,7 +1483,6 @@ static void commitText(u32 len) {
 static void runOp(void) {
     const u32 op = g_Link.op;
     const u64 a0 = g_Link.args[0], a1 = g_Link.args[1], a2 = g_Link.args[2];
-    const u64 a3 = g_Link.args[3];
     u32 err = 0;
     g_Link.rets[0] = g_Link.rets[1] = g_Link.rets[2] = 0;
     g_Link.rets[3] = g_Link.rets[4] = 0;
@@ -2010,144 +1659,6 @@ static void runOp(void) {
     }
     case SfOp_Tick:
         tickOnce();
-        tickWatches();
-        g_Link.rets[0] = 1;
-        break;
-    /* ---- v8 Cheat Engine ops ---- */
-    case SfOp_ScanFirst:
-        g_Link.rets[0] = doScanFirst((u32)a0, a1, (u8)a2);
-        g_Link.rets[1] = (u64)g_scan_n;
-        break;
-    case SfOp_ScanNext:
-        g_Link.rets[0] = doScanNext((u32)a0, a1, (u8)a2, (u32)a3);
-        break;
-    case SfOp_ScanGet: {
-        const u64 idx = a0;
-        if (idx == 0xFFFFFFFFull) {
-            g_Link.rets[0] = (u64)g_scan_n;
-            g_Link.rets[3] = (u64)g_scan_n;
-            break;
-        }
-        if (idx >= (u64)g_scan_n) {
-            err = 0xE0000003u;
-            break;
-        }
-        u64 cur = 0;
-        if (!fastReadVal(g_scan[idx].addr, g_scan_width, &cur))
-            cur = g_scan[idx].val;
-        g_Link.rets[0] = g_scan[idx].addr;
-        g_Link.rets[1] = cur;
-        g_Link.rets[2] = g_scan[idx].val;
-        g_Link.rets[3] = (u64)g_scan_n;
-        break;
-    }
-    case SfOp_MemRead: {
-        u64 v = 0;
-        if (!fastReadVal(a0, (u32)a1, &v)) {
-            err = 0xE0000020u;
-            break;
-        }
-        g_Link.rets[0] = v;
-        break;
-    }
-    case SfOp_MemWrite: {
-        const bool ok = memWriteRaw(a0, a2, (u32)a1, NULL);
-        g_Link.rets[0] = ok ? 1 : 0;
-        break;
-    }
-    case SfOp_WatchList: {
-        const u64 idx = a0;
-        if (idx >= (u64)SF_MAX_WATCH) {
-            err = 0xE0000003u;
-            break;
-        }
-        const SfWatch* w = &g_watch[idx];
-        u64 flags = 0;
-        if (w->used) flags |= 1;
-        if (w->on) flags |= 2;
-        if (w->lock) flags |= 4;
-        if (w->is_float) flags |= 8;
-        u64 cur = 0;
-        if (w->used && !fastReadVal(w->addr, w->width, &cur))
-            cur = 0;
-        g_Link.rets[0] = w->addr;
-        g_Link.rets[1] = w->width;
-        g_Link.rets[2] = w->value;
-        g_Link.rets[3] = flags;
-        g_Link.rets[4] = cur;
-        g_Link.rets[5] = (u64)SF_MAX_WATCH;
-        int n = 0;
-        while (w->name[n] && n < (int)SF_DATA_MAX - 1) {
-            g_Link.data[n] = (u8)w->name[n];
-            n++;
-        }
-        g_Link.data[n] = 0;
-        break;
-    }
-    case SfOp_WatchAdd: {
-        const u64 addr = a0;
-        const u32 width = (u32)a1;
-        const u64 value = a2;
-        const u32 flags = (u32)a3;
-        if ((width != 1 && width != 2 && width != 4 && width != 8) || addr < 0x10000ull) {
-            err = 0xE0000021u;
-            break;
-        }
-        int slot = -1;
-        for (int i = 0; i < SF_MAX_WATCH; i++) {
-            if (!g_watch[i].used) {
-                slot = i;
-                break;
-            }
-        }
-        if (slot < 0) {
-            err = 0xE0000022u;
-            break;
-        }
-        SfWatch* w = &g_watch[slot];
-        memset(w, 0, sizeof(*w));
-        w->used = 1;
-        w->addr = addr;
-        w->width = (u8)width;
-        w->value = value;
-        w->is_float = (flags & 8) ? 1 : 0;
-        w->lock = (flags & 4) ? 1 : 0;
-        w->on = (flags & 2) ? 1 : 0;
-        int n = 0;
-        while (n < 47 && g_Link.data[n]) {
-            w->name[n] = (char)g_Link.data[n];
-            n++;
-        }
-        w->name[n] = 0;
-        g_Link.rets[0] = (u64)slot;
-        break;
-    }
-    case SfOp_WatchSet: {
-        const u64 idx = a0;
-        if (idx >= (u64)SF_MAX_WATCH || !g_watch[idx].used) {
-            err = 0xE0000003u;
-            break;
-        }
-        SfWatch* w = &g_watch[idx];
-        w->value = a1;
-        const u32 flags = (u32)a2;
-        w->lock = (flags & 4) ? 1 : 0;
-        w->on = (flags & 2) ? 1 : 0;
-        g_Link.rets[0] = 1;
-        break;
-    }
-    case SfOp_WatchDel: {
-        const u64 idx = a0;
-        if (idx >= (u64)SF_MAX_WATCH) {
-            err = 0xE0000003u;
-            break;
-        }
-        memset(&g_watch[idx], 0, sizeof(g_watch[idx]));
-        g_Link.rets[0] = 1;
-        break;
-    }
-    case SfOp_WatchClear:
-        memset(g_watch, 0, sizeof(g_watch));
         g_Link.rets[0] = 1;
         break;
     default:
@@ -2171,11 +1682,9 @@ static void worker(void* arg) {
         }
         __atomic_add_fetch(&g_Link.beat, 1, __ATOMIC_RELAXED);
         const u64 now = svcGetSystemTick();
-        if ((now - last_tick) >= (g_interval_ms * ms_ticks)) {
+        if (g_committed && (now - last_tick) >= (g_interval_ms * ms_ticks)) {
             last_tick = now;
-            if (g_committed)
-                tickOnce();
-            tickWatches();
+            tickOnce();
         }
         svcSleepThread(1000000);
     }
