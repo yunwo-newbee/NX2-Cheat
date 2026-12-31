@@ -16,7 +16,7 @@ INCLUDES    := source $(KAIHEN_SRC)/libkaihen/include
 NO_ICON     := 1
 APP_TITLE   := NX2-Cheat
 APP_AUTHOR  := Yunwo
-APP_VERSION := 1.1.0
+APP_VERSION := 1.0.0
 
 include ${TOPDIR}/lib/libultrahand/ultrahand.mk
 
