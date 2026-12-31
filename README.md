@@ -1,4 +1,4 @@
-# NX2-Cheat v1.1.9
+# NX2-Cheat v1.1.0
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -24,6 +24,13 @@ NX2-Cheat supports two kinds of cheat files loaded directly from the SD card, pl
 - `.txt` and `.sfce` files in the same folder are merged in filename order; protocol text budget is about 23 KB, up to 96 entries and 256 SFCE records.
 - The current helper/overlay supports 64-bit games only; 32-bit games are not supported.
 
+## Turning CE results into cheat entries
+
+- In **Cheat Engine → Watch & Lock**, open an item and choose **Add to cheat list…** (the pointer chain detail page has the same button). Type a name on the on-screen keyboard (QWERTY, `A-Z 0-9 _ - .`, up to 40 characters): the entry is written as a normal `[Name]` group into `ce-slot1.sfce`, then the cheat list reloads and switches the new entry on.
+- Adding more entries follows the old SFCE rules (`docs/SFCE_FORMAT.md` §6): a new name is **appended** to the end of `ce-slot1.sfce` (existing groups such as `GOLD` stay untouched); an existing name replaces only that group in place. The file is capped at 8192 bytes and is never written half-way.
+- On the first open after upgrading, missing `ce-slot*.sfce` / `*.txt` files from the old `/switch/seedswap/cheats/<Content TID>/` folder are copied into `/switch/sfcheat/cheats/<Content TID>/` (the old files stay as they are), so groups that used to disappear come back alongside new ones.
+- **Cheat list → Adjust cheat values** lists only CE value entries (`SFCE` `W` records) that have a number to edit: native code cheats and plain on/off switches (lock HP, god mode, infinite ammo, …) are not shown. From there you can **Set value and lock…**, **Rename…** or **Delete** an entry, or convert a code cheat with a resolvable address into an adjustable value entry.
+- Both on-screen keyboards (numeric and name) draw their own centred header and key grid inside the content area.
 ## Layout
 
 | SD card path | Purpose |
@@ -71,10 +78,11 @@ Requires devkitPro (devkitA64 + Switch 2 toolchain), libnx, and libounce; the ov
 - **helper**: `cd helper && make` → `build/sfcheat-helper.nso` (rename to `core.nso`); linker script `attach.ld`, entry point `SfHelperInit`.
 - **overlay**: `cd overlay && make ounce` → `sf-cheat.ovl` (with the Ultrahand `ULTR2` signature); `KAIHEN_SRC` in `Makefile` points to the kaiHEN 1.0.0 source tree.
 
-## Status (v1.1.9)
+## Status (v1.1.0)
 
 - Reads and executes Atmosphère/Lichii native `.txt` and SFCE1 `.sfce` cheats, with value edits, pointer chains, and per-group toggles.
 - Built-in Cheat Engine supports value scanning/rescan/compare for 10 types, up to 32 watch/lock items, 1–5 level pointer scanning (up to 64 chains), and SFCE save/update/delete/group management.
+- CE results can be turned into cheat entries: watch items and pointer chains offer “Add to cheat list…”, and “Adjust cheat values” can re-value, rename or delete CE value entries (entries without an editable number are not listed).
 - The watch list marks stale entries in red and offers “Delete all stale entries”; before a pointer scan it checks whether the target address is still readable, avoiding scans against stale absolute addresses from a previous session.
 - Pointer anchor scanning covers static module memory across the process, including large main modules; it now stops a phase at the end of the valid address space instead of walking 256 TB of unmapped VA, which caused timeouts. Legacy `.sfce` “module index” anchors may still fail to resolve when a game's module table changes (partial compatibility).
 - Known limitations: 32-bit games are unsupported; `04000000` code patches on Switch 2 execute-only code pages are not guaranteed to work; control opcodes such as button conditions and register save/restore in Atmosphère/Lichii cheats are not implemented. See `docs/CHEAT_GUIDE.md` and `docs/SFCE_FORMAT.md` (currently in Chinese).
