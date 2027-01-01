@@ -1,4 +1,4 @@
-# NX2-Cheat v1.1.0
+# NX2-Cheat v1.1.1
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -86,7 +86,7 @@ Requires devkitPro (devkitA64 + Switch 2 toolchain), libnx, and libounce; the ov
 - **helper**: `cd helper && make` → `build/sfcheat-helper.nso` (rename to `core.nso`); linker script `attach.ld`, entry point `SfHelperInit`.
 - **overlay**: `cd overlay && make ounce` → `sf-cheat.ovl` (with the Ultrahand `ULTR2` signature); `KAIHEN_SRC` in `Makefile` points to the kaiHEN 1.0.0 source tree.
 
-## Status (v1.1.0)
+## Status (v1.1.1)
 
 - Reads and executes Atmosphère/Lichii native `.txt` and SFCE1 `.sfce` cheats, with value edits, pointer chains, and per-group toggles.
 - Built-in Cheat Engine supports value scanning/rescan/compare for 10 types, up to 32 watch/lock items, 1–5 level pointer scanning (up to 64 chains), and SFCE save/update/delete/group management.

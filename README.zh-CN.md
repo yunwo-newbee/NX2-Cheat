@@ -1,4 +1,4 @@
-# NX2-Cheat v1.1.0
+# NX2-Cheat v1.1.1
 
 [English](README.md) | **简体中文**
 
@@ -87,7 +87,7 @@ NX2-Cheat 是 Ultrahand（libultrahand + nx-ovlloader）弹出层，自身不带
 - **helper**：`cd helper && make` → `build/sfcheat-helper.nso`（重命名为 `core.nso`）；链接脚本 `attach.ld`，入口 `SfHelperInit`。
 - **overlay**：`cd overlay && make ounce` → `sf-cheat.ovl`（带 Ultrahand `ULTR2` 签名）；`Makefile` 中的 `KAIHEN_SRC` 指向 kaiHEN 1.0.0 源码。
 
-## 当前状态（v1.1.0）
+## 当前状态（v1.1.1）
 
 - 可读取并执行 Atmosphère/Lichii 原生 `.txt` 与 SFCE1 `.sfce` 金手指；支持数值、指针链和分组开关。
 - 游戏内 Cheat Engine 已支持 10 种数值类型的搜索/再次扫描/比较、最多 32 项监视与锁定、1–5 级指针扫描（最多 64 条链）以及 SFCE 保存/更新/删除/分组管理。

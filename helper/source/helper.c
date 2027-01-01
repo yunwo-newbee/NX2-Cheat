@@ -11,6 +11,7 @@
 #include <switch/types.h>
 #include <switch/result.h>
 #include <switch/kernel/svc.h>
+#include <switch/arm/counter.h>
 #include <switch/sf/service.h>
 #include <switch/services/sm.h>
 #include <string.h>
@@ -19,7 +20,7 @@
 
 #define SF_MAGIC 0x3154414548434653ULL /* "SFCHEAT1" little-endian */
 #define SF_VERSION 2u
-#define SF_BUILD_TAG 16u /* logged by the overlay through SfOp_Diag(0xFFFE) */
+#define SF_BUILD_TAG 17u /* logged by the overlay through SfOp_Diag(0xFFFE) */
 #define SF_DATA_MAX 1024u
 #define SF_TEXT_MAX 24576
 #define SF_MAX_ENTRIES 96
@@ -1716,6 +1717,11 @@ static u32 g_scan_width;
 static u8 g_scan_is_float;
 static u32 g_scan_type;
 static u64 g_scan_first_value;
+static u64 g_scan_bytes;      /* diagnostics of the last scan (v17) */
+static u32 g_scan_regions;
+static u32 g_scan_ms;
+static u8 g_scan_trunc;
+static u8 g_scan_query_err;   /* svcQueryMemory failed during the walk */
 static SfWatch g_watch[SF_MAX_WATCH];
 
 /* ---- v12 type helpers (type ids match the overlay / old SeedFusion CE) ---- */
@@ -1800,6 +1806,19 @@ static bool scanMatchT(u32 type, u32 cmp, u64 oldv, u64 newv, u64 want) {
     }
 }
 
+/* v17: one aligned 64-bit load feeds two u32 (or four u16 / eight u8)
+ * candidates, and the scan records how long/how much it examined so the
+ * overlay can tell "no match" from "timed out". */
+static inline void scanHitAdd(u32 type, u64 addr, u64 v, u64 want) {
+    if (g_scan_n >= SF_MAX_SCAN)
+        return;
+    if (scanMatchT(type, 0, v, v, want)) {
+        g_scan[g_scan_n].addr = addr;
+        g_scan[g_scan_n].val = v;
+        g_scan_n++;
+    }
+}
+
 /* a0 = type id (0..9), a1 = query value */
 static u32 doScanFirst(u32 type, u64 value) {
     g_scan_n = 0;
@@ -1807,17 +1826,25 @@ static u32 doScanFirst(u32 type, u64 value) {
     g_scan_type = type;
     g_scan_is_float = sfTypeIsFloat(type);
     g_scan_first_value = 0;
+    g_scan_bytes = 0;
+    g_scan_regions = 0;
+    g_scan_ms = 0;
+    g_scan_trunc = 0;
+    g_scan_query_err = 0;
     const u32 width = g_scan_width;
     if (!width || type >= 10)
         return 0;
     g_scan_first_value = value;
-    const u64 self = (u64)(uintptr_t)&kaihenModuleObject;
+    const u64 self = (u64)(uintptr_t)&g_Link;
+    const u64 start_tick = armGetSystemTick();
     u64 addr = 0x1000;
     for (int guard = 0; guard < SF_QUERY_GUARD && g_scan_n < SF_MAX_SCAN; guard++) {
         MemoryInfo mi;
         u32 page = 0;
-        if (R_FAILED(svcQueryMemory(&mi, &page, addr)))
+        if (R_FAILED(svcQueryMemory(&mi, &page, addr))) {
+            g_scan_query_err = 1;
             break;
+        }
         if (mi.size == 0) {
             addr = (addr + 0x1000) & ~0xFFFull;
             if (addr <= 0x1000)
@@ -1830,23 +1857,42 @@ static u32 doScanFirst(u32 type, u64 value) {
             break;
         if (mi.type != MemType_Unmapped && (mi.perm & Perm_W) && (mi.perm & Perm_R) &&
             !(mi.perm & Perm_X) && !(self >= rbase && self < rend)) {
-            u64 cur = (rbase + width - 1) & ~(u64)(width - 1);
+            g_scan_regions++;
+            u64 cur = rbase;
+            for (; cur + 8 <= rend && g_scan_n < SF_MAX_SCAN; cur += 8) {
+                const u64 w = *(const volatile u64*)(uintptr_t)cur;
+                if (width == 4) {
+                    scanHitAdd(type, cur, (u64)(u32)w, value);
+                    if (g_scan_n < SF_MAX_SCAN)
+                        scanHitAdd(type, cur + 4, (u64)(u32)(w >> 32), value);
+                } else if (width == 8) {
+                    scanHitAdd(type, cur, w, value);
+                } else if (width == 2) {
+                    for (int k = 0; k < 8 && g_scan_n < SF_MAX_SCAN; k += 2)
+                        scanHitAdd(type, cur + (u64)k, (w >> (k * 8)) & 0xFFFFull, value);
+                } else {
+                    for (int k = 0; k < 8 && g_scan_n < SF_MAX_SCAN; k++)
+                        scanHitAdd(type, cur + (u64)k, (w >> (k * 8)) & 0xFFull, value);
+                }
+            }
+            g_scan_bytes += cur - rbase;
             for (; cur + width <= rend && g_scan_n < SF_MAX_SCAN; cur += width) {
                 const volatile u8* p = (const volatile u8*)(uintptr_t)cur;
                 u64 v = 0;
                 for (u32 b = 0; b < width; b++)
                     v |= (u64)p[b] << (b * 8);
-                if (scanMatchT(type, 0, v, v, value)) {
-                    g_scan[g_scan_n].addr = cur;
-                    g_scan[g_scan_n].val = v;
-                    g_scan_n++;
-                }
+                scanHitAdd(type, cur, v, value);
             }
         }
         addr = rend;
         if (addr >= 0x0001000000000000ull)
             break;
     }
+    if (g_scan_n >= SF_MAX_SCAN)
+        g_scan_trunc = 1;
+    const u64 freq = armGetSystemTickFreq();
+    const u64 dt = armGetSystemTick() - start_tick;
+    g_scan_ms = freq ? (u32)((dt * 1000ull) / freq) : 0;
     return (u32)g_scan_n;
 }
 
@@ -2539,9 +2585,14 @@ static void runOp(void) {
     case SfOp_ScanFirst:
         g_Link.rets[0] = doScanFirst((u32)a0, a1);
         g_Link.rets[1] = (u64)g_scan_n;
+        g_Link.rets[2] = (u64)g_scan_ms;
+        g_Link.rets[3] = g_scan_bytes;
+        g_Link.rets[4] = (u64)g_scan_regions;
+        g_Link.rets[5] = (u64)g_scan_trunc | ((u64)g_scan_query_err << 1);
         break;
     case SfOp_ScanNext:
         g_Link.rets[0] = doScanNext((u32)a0, a1, (u32)a3);
+        g_Link.rets[1] = (u64)g_scan_n;
         break;
     case SfOp_ScanGet: {
         const u64 idx = a0;

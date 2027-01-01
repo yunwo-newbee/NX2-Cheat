@@ -10,6 +10,7 @@
 #include "i18n.h"
 
 #include <switch.h>
+#include <switch/arm/counter.h>
 #include <switch/services/pm.h>
 #include <kaihen.h>
 
@@ -481,19 +482,29 @@ public:
     }
 
     bool refreshGame() {
-        if (!openRo())
+        if (!openRo()) {
+            lastError = 0xE0000101u;
             return false;
+        }
         if (pid && proc != INVALID_HANDLE)
             return true;
         u64 p = 0;
-        if (R_FAILED(pmdmntGetApplicationProcessId(&p)) || !p)
+        Result rc = pmdmntGetApplicationProcessId(&p);
+        if (R_FAILED(rc) || !p) {
+            lastError = R_FAILED(rc) ? (u32)rc : 0xE0000103u;
             return false;
+        }
         pid = p;
         tid = 0;
         pmdmntGetProgramId(&tid, p);
         if (proc == INVALID_HANDLE) {
-            if (R_FAILED(kaihenGetApplicationProcess(&ro, pid, &proc)))
+            rc = kaihenGetApplicationProcess(&ro, pid, &proc);
+            if (R_FAILED(rc)) {
+                lastError = (u32)rc;
+                proc = INVALID_HANDLE;
+                pid = 0;
                 return false;
+            }
         }
         return proc != INVALID_HANDLE;
     }
@@ -538,49 +549,107 @@ public:
         fclose(f);
     }
 
-    static bool isHelperRegion(u32 type) {
-        return type == MemType_ModuleCodeMutable || type == MemType_CodeWritable ||
-               type == MemType_CodeMutable;
+    static bool isReadableCodeRegion(u32 type) {
+        return type == MemType_CodeStatic || type == MemType_CodeMutable ||
+               type == MemType_ModuleCodeStatic || type == MemType_ModuleCodeMutable ||
+               type == MemType_CodeReadOnly || type == MemType_CodeWritable;
     }
 
+    // v1.4.1: walk every readable code/module region (RO can only map those),
+    // tolerate query/read hiccups, verify the magic with linkAt(), and log the
+    // walk summary so a failed bind can be diagnosed from overlay.log.
     bool scanForLink() {
+        const u64 t0 = armGetSystemTick();
         std::vector<u8> buf(0x10000);
+        struct RegLog {
+            u64 addr, size;
+            u32 type, perm;
+            int ok;
+        };
+        RegLog regs[16];
+        int regLog = 0;
+        int regions = 0, cands = 0, readFail = 0, magicHits = 0, badMagic = 0;
+        u64 bytes = 0;
         u64 addr = 0x1000;
-        for (int guard = 0; guard < 20000; guard++) {
+        int failStreak = 0;
+        auto msSince = [&](u64 s) -> u64 {
+            const u64 f = armGetSystemTickFreq();
+            return f ? ((armGetSystemTick() - s) * 1000ull) / f : 0;
+        };
+        auto logSummary = [&](int found) {
+            logLine("link: scan regions=%d cands=%d bytes=%llu readfail=%d magic=%d bad=%d "
+                    "elapsed=%llums found=%d",
+                    regions, cands, (unsigned long long)bytes, readFail, magicHits, badMagic,
+                    (unsigned long long)msSince(t0), found);
+            for (int i = 0; i < regLog; i++)
+                logLine("link: region %016llx size=%llx type=%u perm=%u read=%s",
+                        (unsigned long long)regs[i].addr, (unsigned long long)regs[i].size,
+                        regs[i].type, regs[i].perm, regs[i].ok ? "ok" : "fail");
+        };
+        for (int guard = 0; guard < 200000 && addr < 0x100000000000ULL; guard++) {
             MemoryInfo mi;
             memset(&mi, 0, sizeof(mi));
-            if (R_FAILED(kaihenQueryApplicationMemory(&ro, proc, addr, &mi)))
-                break;
-            if (mi.size == 0)
-                break;
-            const u64 next = mi.addr + mi.size;
-            if (next <= addr)
-                break;
-            if (isHelperRegion(mi.type) && (mi.perm & Perm_R) && mi.size <= 0x2000000) {
+            const Result rc = kaihenQueryApplicationMemory(&ro, proc, addr, &mi);
+            if (R_FAILED(rc) || mi.size == 0 || mi.addr + mi.size <= addr) {
+                if (++failStreak > 64)
+                    break;
+                const u64 step = (!R_FAILED(rc) && mi.size && mi.addr + mi.size > addr)
+                                     ? (mi.addr + mi.size - addr)
+                                     : 0x1000;
+                const u64 na = addr + (step ? step : 0x1000);
+                if (na <= addr)
+                    break;
+                addr = na;
+                continue;
+            }
+            failStreak = 0;
+            regions++;
+            const u64 rbase = mi.addr;
+            const u64 rend = mi.addr + mi.size;
+            if (isReadableCodeRegion(mi.type) && (mi.perm & Perm_R) && mi.size <= 0x4000000) {
+                cands++;
+                int regionOk = 0;
                 for (size_t off = 0; off < mi.size;) {
                     size_t chunk = mi.size - off;
                     if (chunk > buf.size())
                         chunk = buf.size();
-                    if (R_SUCCEEDED(kaihenReadApplicationMemory(&ro, proc, mi.addr + off,
+                    if (R_SUCCEEDED(kaihenReadApplicationMemory(&ro, proc, rbase + off,
                                                                buf.data(), chunk))) {
+                        regionOk = 1;
+                        bytes += chunk;
                         for (size_t i = 0; i + sizeof(u64) <= chunk; i += 8) {
                             u64 v = 0;
                             memcpy(&v, buf.data() + i, sizeof(v));
                             if (v == kSfMagic) {
-                                link = mi.addr + off + i;
-                                linkOk = true;
-                                saveCachedLink();
-                                return true;
+                                magicHits++;
+                                const u64 a = rbase + off + i;
+                                if (linkAt(a)) {
+                                    link = a;
+                                    linkOk = true;
+                                    saveCachedLink();
+                                    logSummary(1);
+                                    return true;
+                                }
+                                badMagic++;
                             }
                         }
+                    } else {
+                        readFail++;
                     }
                     off += chunk;
                 }
+                if (regLog < 16) {
+                    regs[regLog].addr = rbase;
+                    regs[regLog].size = mi.size;
+                    regs[regLog].type = mi.type;
+                    regs[regLog].perm = mi.perm;
+                    regs[regLog].ok = regionOk;
+                    regLog++;
+                }
             }
-            addr = next;
-            if (addr >= 0x100000000000ULL)
-                break;
+            addr = rend;
         }
+        logSummary(0);
         return false;
     }
 
@@ -741,15 +810,15 @@ public:
         // maps host -> content, so the game must be bound first.
         if (!refreshGame()) {
             note = L("内存助手未连接（/switch/sfcheat/attach/core.nso 未注入，检查 kaiHEN 插件 sfcheat 与 attach=1）");
-            logLine("open: helper link missing host=%016llx err=0x%x", (unsigned long long)tid,
-                    lastError);
+            logLine("open: attach missing host=%016llx err=0x%x (ro:dmnt / kaihenGetApplicationProcess failed)",
+                    (unsigned long long)tid, lastError);
             return;
         }
         resolveContent();
         if (!bindLink()) {
             note = L("内存助手未连接（/switch/sfcheat/attach/core.nso 未注入，检查 kaiHEN 插件 sfcheat 与 attach=1）");
-            logLine("open: helper link missing host=%016llx err=0x%x", (unsigned long long)tid,
-                    lastError);
+            logLine("open: helper core link missing host=%016llx content=%016llx err=0x%x",
+                    (unsigned long long)tid, (unsigned long long)contentTid, lastError);
             return;
         }
         std::string text;
@@ -1115,6 +1184,13 @@ public:
     // -----------------------------------------------------------------
     int coreBuild = 0;
     u64 watchesLoadedSession = 0;
+    // v1.4.1 diagnostics of the last CE scan (coreBuild >= 17 reports them)
+    bool scanTimedOut = false;
+    bool scanTrunc = false;
+    bool scanQueryErr = false;
+    u64 scanMs = 0;
+    u64 scanBytes = 0;
+    u32 scanRegions = 0;
 
     struct WatchInfo {
         u64 addr = 0, value = 0, cur = 0;
@@ -1165,15 +1241,33 @@ public:
 
     u32 scanFirst(int typeId, u64 value) {
         SfLink o;
-        if (!send(SfOp_ScanFirst, (u64)typeId, value, 0, 0, nullptr, 0, &o, 20000))
+        scanTimedOut = false;
+        scanTrunc = scanQueryErr = false;
+        scanMs = scanBytes = 0;
+        scanRegions = 0;
+        if (!send(SfOp_ScanFirst, (u64)typeId, value, 0, 0, nullptr, 0, &o, 90000)) {
+            scanTimedOut = true;
             return 0;
+        }
+        if (o.error)
+            return 0;
+        if (coreBuild >= 17) {
+            scanMs = o.rets[2];
+            scanBytes = o.rets[3];
+            scanRegions = (u32)o.rets[4];
+            scanTrunc = (o.rets[5] & 1) != 0;
+            scanQueryErr = (o.rets[5] & 2) != 0;
+        }
         return (u32)o.rets[0];
     }
 
     u32 scanNext(int typeId, u64 value, int cmp) {
         SfLink o;
-        if (!send(SfOp_ScanNext, (u64)typeId, value, 0, (u64)cmp, nullptr, 0, &o, 20000))
+        scanTimedOut = false;
+        if (!send(SfOp_ScanNext, (u64)typeId, value, 0, (u64)cmp, nullptr, 0, &o, 90000)) {
+            scanTimedOut = true;
             return 0;
+        }
         return (u32)o.rets[0];
     }
 
@@ -2714,15 +2808,49 @@ public:
         if (g_ce.pendingKind == 1) {
             const u32 n = e.scanFirst(g_ce.pendingType, g_ce.pendingValue);
             const std::string val = ceShort(g_ce.pendingValue, g_ce.pendingType);
-            snprintf(msg, sizeof(msg), L("首次扫描 %s=%s：%u 条"), ceTypeName(g_ce.pendingType).c_str(),
-                     val.c_str(), n);
+            if (e.scanTimedOut) {
+                snprintf(msg, sizeof(msg), L("扫描超时：内存助手在 %u 秒内没有返回，请重试"), 180u);
+                logLine("ce: scan first TIMEOUT type=%d value=%s", g_ce.pendingType, val.c_str());
+            } else if (n == 0) {
+                if (e.coreBuild >= 17) {
+                    snprintf(msg, sizeof(msg),
+                             L("没有找到匹配值（扫描 %llu MB / %u 个区域，用时 %.1f 秒）"),
+                             (unsigned long long)(e.scanBytes >> 20), e.scanRegions,
+                             (double)e.scanMs / 1000.0);
+                } else {
+                    snprintf(msg, sizeof(msg), L("没有找到匹配值"));
+                }
+                logLine("ce: scan first type=%d value=%s -> 0 (ms=%llu bytes=%llu regions=%u "
+                        "trunc=%d qerr=%d)",
+                        g_ce.pendingType, val.c_str(), (unsigned long long)e.scanMs,
+                        (unsigned long long)e.scanBytes, e.scanRegions, e.scanTrunc ? 1 : 0,
+                        e.scanQueryErr ? 1 : 0);
+            } else {
+                if (e.scanTrunc) {
+                    snprintf(msg, sizeof(msg),
+                             L("首次扫描 %s=%s：%u 条（已达上限，结果被截断）"),
+                             ceTypeName(g_ce.pendingType).c_str(), val.c_str(), n);
+                } else {
+                    snprintf(msg, sizeof(msg), L("首次扫描 %s=%s：%u 条"),
+                             ceTypeName(g_ce.pendingType).c_str(), val.c_str(), n);
+                }
+                logLine("ce: scan first type=%d value=%s -> %u (ms=%llu bytes=%llu regions=%u "
+                        "trunc=%d qerr=%d)",
+                        g_ce.pendingType, val.c_str(), n, (unsigned long long)e.scanMs,
+                        (unsigned long long)e.scanBytes, e.scanRegions, e.scanTrunc ? 1 : 0,
+                        e.scanQueryErr ? 1 : 0);
+            }
             g_ce.message = msg;
-            logLine("ce: scan first type=%d value=%s -> %u", g_ce.pendingType, val.c_str(), n);
         } else {
             const u32 n = e.scanNext(g_ce.pendingType, g_ce.pendingValue, g_ce.pendingCmp);
-            snprintf(msg, sizeof(msg), L("再次扫描后剩余 %u 条"), n);
+            if (e.scanTimedOut) {
+                snprintf(msg, sizeof(msg), L("再次扫描超时：内存助手在 %u 秒内没有返回，请重试"), 180u);
+                logLine("ce: scan next TIMEOUT cmp=%d type=%d", g_ce.pendingCmp, g_ce.pendingType);
+            } else {
+                snprintf(msg, sizeof(msg), L("再次扫描后剩余 %u 条"), n);
+                logLine("ce: scan next cmp=%d type=%d -> %u", g_ce.pendingCmp, g_ce.pendingType, n);
+            }
             g_ce.message = msg;
-            logLine("ce: scan next cmp=%d type=%d -> %u", g_ce.pendingCmp, g_ce.pendingType, n);
         }
         g_ce.pendingKind = 0;
         g_ce.busyFrames = 0;

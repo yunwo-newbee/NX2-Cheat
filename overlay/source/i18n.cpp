@@ -298,6 +298,11 @@ const Pair kPairs[] = {
     {"CE 金手指", "CE cheat"},
     {"没有可调整数值的 CE 金手指项", "No CE cheat with an adjustable value"},
     {"包含 %d 条记录（改值时一起写入）", "%d records (all written on value change)"},
+    {"扫描超时：内存助手在 %u 秒内没有返回，请重试", "Scan timed out: the memory helper did not answer within %u seconds, try again"},
+    {"没有找到匹配值", "No matching values found"},
+    {"没有找到匹配值（扫描 %llu MB / %u 个区域，用时 %.1f 秒）", "No matching values found (%llu MB scanned in %u regions, %.1f s)"},
+    {"首次扫描 %s=%s：%u 条（已达上限，结果被截断）", "First scan %s=%s: %u hits (limit reached, results truncated)"},
+    {"再次扫描超时：内存助手在 %u 秒内没有返回，请重试", "Next scan timed out: the memory helper did not answer within %u seconds, try again"},
 };
 
 constexpr int kPairCount = (int)(sizeof(kPairs) / sizeof(kPairs[0]));
