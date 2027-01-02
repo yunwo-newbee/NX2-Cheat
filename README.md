@@ -4,7 +4,7 @@
 
 A standalone in-game cheat overlay for Switch 2: an Ultrahand overlay plus a kaiHEN 1.0.0 plugin that injects a small helper module into any 64-bit game launched through a borrowed host.
 
-> **Prerequisite (not included in this repository/release):** NX2-Cheat is only an overlay/plugin/helper set and cannot be opened by itself. You need the Tesla-style overlay environment installed first: **nx-ovlloader** (<https://github.com/ppkantorski/nx-ovlloader>) + **Ultrahand Overlay** (`ovlmenu.ovl`, the Tesla-style overlay menu, <https://github.com/ppkantorski/Ultrahand-Overlay>). Original Tesla-Menu project for reference: <https://github.com/WerWolv/Tesla-Menu>.
+> **Prerequisite (not included in this repository/release):** NX2-Cheat is only an overlay/plugin/helper set and cannot be opened by itself. Install **Ultrahand Overlay** for Switch 2 first using the `sdout-ounce.zip` package from <https://github.com/ppkantorski/Ultrahand-Overlay/releases> (project page: <https://github.com/ppkantorski/Ultrahand-Overlay>). It includes the `nx-ovlloader` plugin and `ovlmenu.ovl`.
 
 ## Supported cheat types
 
@@ -63,7 +63,7 @@ NX2-Cheat supports three kinds of cheat files loaded directly from the SD card, 
 
 ## Install
 
-1. **Install the Tesla-style overlay environment first (not included in this release)**: [nx-ovlloader](https://github.com/ppkantorski/nx-ovlloader) + [Ultrahand Overlay](https://github.com/ppkantorski/Ultrahand-Overlay) (`ovlmenu.ovl`). NX2-Cheat cannot run without it. The original [Tesla-Menu](https://github.com/WerWolv/Tesla-Menu) project is the upstream reference for the Tesla overlay menu.
+1. **Install Ultrahand Overlay for Switch 2 first (not included in this release)**: download `sdout-ounce.zip` from [Ultrahand Overlay Releases](https://github.com/ppkantorski/Ultrahand-Overlay/releases). It includes the `nx-ovlloader` plugin and `ovlmenu.ovl`. NX2-Cheat cannot run without it.
 2. Extract the release package to the SD card root. The v1.2.0 zip contains only the updated files:
    - `switch/sfcheat/attach/core.nso`
    - `switch/.overlays/sf-cheat.ovl`

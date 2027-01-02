@@ -4,7 +4,7 @@
 
 Switch 2 独立游戏内金手指（Ultrahand 弹出层 + kaiHEN 1.0.0 插件 + 注入式内存助手）。
 
-> **运行前提（本项目/发布包不含，需要另装）：** NX2-Cheat 只是一个 overlay/插件/内存助手组合，不能单独运行。主机必须先装好特斯拉（Tesla）风格弹出层环境：**nx-ovlloader**（<https://github.com/ppkantorski/nx-ovlloader>）+ **Ultrahand Overlay**（`ovlmenu.ovl`，特斯拉风格弹出层菜单，<https://github.com/ppkantorski/Ultrahand-Overlay>）。上游 Tesla-Menu 项目地址：<https://github.com/WerWolv/Tesla-Menu>。
+> **运行前提（本项目/发布包不含，需要另装）：** NX2-Cheat 只是一个 overlay/插件/内存助手组合，不能单独运行。主机必须先安装 Switch 2 版 **Ultrahand Overlay**：从 <https://github.com/ppkantorski/Ultrahand-Overlay/releases> 下载完整包 `sdout-ounce.zip`（项目主页：<https://github.com/ppkantorski/Ultrahand-Overlay>），里面已经包含 `nx-ovlloader` 插件和 `ovlmenu.ovl`。
 
 ## 支持的金手指类型
 
@@ -63,7 +63,7 @@ NX2-Cheat 支持三类可以从 SD 卡直接加载的金手指文件，以及游
 
 ## 安装
 
-1. **先安装特斯拉（Tesla）风格弹出层环境（本发布包不含）**：[nx-ovlloader](https://github.com/ppkantorski/nx-ovlloader) + [Ultrahand Overlay](https://github.com/ppkantorski/Ultrahand-Overlay)（`ovlmenu.ovl`）。没有这个环境，NX2-Cheat 无法呼出。[Tesla-Menu 原项目](https://github.com/WerWolv/Tesla-Menu) 是特斯拉弹出层菜单的上游参考。
+1. **先安装 Switch 2 版 Ultrahand Overlay（本发布包不含）**：从 [Ultrahand Overlay Releases](https://github.com/ppkantorski/Ultrahand-Overlay/releases) 下载 `sdout-ounce.zip`，里面已经包含 `nx-ovlloader` 插件和 `ovlmenu.ovl`。没有它，NX2-Cheat 无法呼出。
 2. 将 Release 包按 SD 路径解压到 SD 卡根目录。v1.2.0 包只包含本轮更新的文件：
    - `switch/sfcheat/attach/core.nso`
    - `switch/.overlays/sf-cheat.ovl`

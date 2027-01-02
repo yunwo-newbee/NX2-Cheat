@@ -4,15 +4,13 @@
 
 兼容性与稳定性版本：支持 TalNX2 `.tnx` 金手指，并补齐诊断日志、保护页/自身内存跳过、主模块基址校验和冻结写入失败检测；包含 v1.1.1 之后开发的 CE/内存助手修复。
 
-## 运行前提——需要特斯拉（Tesla）/ Ultrahand 弹出层插件（本发布包不含）
+## 运行前提——需要 Ultrahand Overlay（本发布包不含）
 
-NX2-Cheat 只是一个 overlay + 插件 + 内存助手的组合，**不能单独运行**。使用前主机必须已安装特斯拉风格的弹出层环境（不在本发布包的 zip 里）：
+NX2-Cheat 只是一个 overlay + 插件 + 内存助手的组合，**不能单独运行**。使用前主机必须已安装 Switch 2 版 **Ultrahand Overlay**（不在本发布包的 zip 里）：
 
-- **nx-ovlloader**：<https://github.com/ppkantorski/nx-ovlloader>
-- **Ultrahand Overlay**（特斯拉风格弹出层菜单 / `ovlmenu.ovl`，负责从 `/switch/.overlays/` 加载 overlay）：<https://github.com/ppkantorski/Ultrahand-Overlay>
-- **Tesla-Menu 原项目**（上游参考）：<https://github.com/WerWolv/Tesla-Menu>
+- **Ultrahand Overlay**：从 <https://github.com/ppkantorski/Ultrahand-Overlay/releases> 下载 Switch 2 完整包 `sdout-ounce.zip`（项目主页：<https://github.com/ppkantorski/Ultrahand-Overlay>），里面已经包含 `nx-ovlloader` 插件和 `ovlmenu.ovl`。
 
-如果没有安装这个插件/环境，只把 `sf-cheat.ovl` 拷到 SD 卡不会生效，也无法呼出 NX2-Cheat。另外主机需要运行 **kaiHEN 1.0.0**（含 `henAddGameModules` 插件接口和 `libkaihen` 运行时）。
+如果没有安装 Ultrahand Overlay，只把 `sf-cheat.ovl` 拷到 SD 卡不会生效，也无法呼出 NX2-Cheat。另外主机需要运行 **kaiHEN 1.0.0**（含 `henAddGameModules` 插件接口和 `libkaihen` 运行时）。
 
 ## 更新内容
 
@@ -37,7 +35,7 @@ v1.2.0 包只包含本轮实际改动的文件。kaiHEN 插件相对 v1.1.1+ 未
 
 ## 安装与呼出
 
-1. 先安装 **nx-ovlloader + Ultrahand Overlay**（地址见上）。本发布包的 zip 不包含它们。
+1. 先安装 Switch 2 版 **Ultrahand Overlay**（上面的 `sdout-ounce.zip`）。本发布包的 zip 不包含它。
 2. 将 `NX2-Cheat-v1.2.0.zip` 按上表路径解压到 SD 卡根目录，保留 v1.1.1+ 已安装的 `/kaihen/plugins/sfcheat/sfcheat.nso`。
 3. 确认 **kaiHEN 1.0.0** 正在运行，然后重启主机或重新加载 HEN，让 `/switch/.overlays/` 重新扫描。
 4. 把金手指文件放入 `/switch/sfcheat/cheats/<内容TID>/`（`.txt`、`.sfce` 和/或 `.tnx`）。

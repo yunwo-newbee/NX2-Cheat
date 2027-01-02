@@ -2,10 +2,7 @@
 
 NX2-Cheat 是 Switch 2 上的独立游戏内金手指 overlay：由 Tesla 风格弹出层（Ultrahand Overlay + nx-ovlloader）、kaiHEN 1.0.0 插件和注入到游戏进程的内存助手组成。
 
-> **运行前提**：主机必须先安装特斯拉风格弹出层环境（本项目的发布包不包含）：
-> - nx-ovlloader：<https://github.com/ppkantorski/nx-ovlloader>
-> - Ultrahand Overlay：<https://github.com/ppkantorski/Ultrahand-Overlay>
-> - Tesla-Menu 原项目参考：<https://github.com/WerWolv/Tesla-Menu>
+> **运行前提**：主机必须先安装 Switch 2 版 **Ultrahand Overlay**（本项目的发布包不包含）：从 <https://github.com/ppkantorski/Ultrahand-Overlay/releases> 下载完整包 `sdout-ounce.zip`（项目主页：<https://github.com/ppkantorski/Ultrahand-Overlay>），里面已经包含 `nx-ovlloader` 插件和 `ovlmenu.ovl`。
 >
 > 同时主机需要运行 **kaiHEN 1.0.0**（含 `henAddGameModules` 插件接口与 `libkaihen` 运行时）。游戏内按住 **ZL + ZR + 十字键下** 呼出 Ultrahand → **Overlays** → **NX2-Cheat**；可用触屏（点按/拖动滚动）或方向键，**A** 确认、**B** 返回。
 
@@ -79,7 +76,7 @@ SD:/switch/sfcheat/cheats/<内容TID>/<BID>.txt
 
 ## 三、安装与更新（v1.2.0）
 
-1. 先安装 **nx-ovlloader + Ultrahand Overlay**（见文首地址）；本发布包不包含它们。
+1. 先安装 Switch 2 版 **Ultrahand Overlay**（见文首地址的 `sdout-ounce.zip`）；本发布包不包含它。
 2. 将 `NX2-Cheat-v1.2.0.zip` 解压到 SD 卡根目录。v1.2.0 只包含本轮更新的文件：
    - `switch/sfcheat/attach/core.nso` → `/switch/sfcheat/attach/core.nso`
    - `switch/.overlays/sf-cheat.ovl` → `/switch/.overlays/sf-cheat.ovl`
@@ -89,7 +86,7 @@ SD:/switch/sfcheat/cheats/<内容TID>/<BID>.txt
 
 ## 四、常见问题
 
-- **看不到 NX2-Cheat**：确认已装 nx-ovlloader + Ultrahand Overlay、`sf-cheat.ovl` 位于 `/switch/.overlays/`，替换文件后重启主机或重载 HEN。
+- **看不到 NX2-Cheat**：确认已安装 Switch 2 版 Ultrahand Overlay（`sdout-ounce.zip`）、`sf-cheat.ovl` 位于 `/switch/.overlays/`，替换文件后重启主机或重载 HEN。
 - **提示 Incompatible on Switch 2**：确认使用的是本 v1.2.0 包里的 `sf-cheat.ovl`（带 `ULTR2` 签名）。
 - **没有金手指文件**：检查目录是否为 `/switch/sfcheat/cheats/<内容TID>/`，文件是否为 `.txt`、`.sfce` 或 `.tnx`，并查看 `/switch/sfcheat/logs/overlay.log`。
 - **TnX 项提示无效/err=3/4**：查看 `overlay.log` 中对应条目的 `tnxdiag`/`codeio` 行；常见原因是模式未匹配、读取保护页或冻结指针链解析/写入失败。

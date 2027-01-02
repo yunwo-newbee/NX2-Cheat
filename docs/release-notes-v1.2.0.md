@@ -4,15 +4,13 @@
 
 Compatibility and reliability release: TalNX2 `.tnx` trainers are supported with detailed diagnostics and robust address/base handling. Includes the CE/helper fixes developed since v1.1.1.
 
-## Prerequisite — Tesla / Ultrahand overlay environment (NOT included in this release)
+## Prerequisite — Ultrahand Overlay (NOT included in this release)
 
-NX2-Cheat is only an overlay + plugin + memory helper. It **cannot be launched by itself**. Before using it, install the Tesla-style overlay environment on the console (it is not in this release zip):
+NX2-Cheat is only an overlay + plugin + memory helper. It **cannot be launched by itself**. Before using it, install **Ultrahand Overlay** for Switch 2 on the console (it is not in this release zip):
 
-- **nx-ovlloader**: <https://github.com/ppkantorski/nx-ovlloader>
-- **Ultrahand Overlay** (the Tesla-style overlay menu / `ovlmenu.ovl`, loads overlays from `/switch/.overlays/`): <https://github.com/ppkantorski/Ultrahand-Overlay>
-- Original **Tesla-Menu** project (upstream reference): <https://github.com/WerWolv/Tesla-Menu>
+- **Ultrahand Overlay**: download the Switch 2 package `sdout-ounce.zip` from <https://github.com/ppkantorski/Ultrahand-Overlay/releases> (project page: <https://github.com/ppkantorski/Ultrahand-Overlay>). It includes the `nx-ovlloader` plugin and `ovlmenu.ovl`.
 
-Without this plugin/environment, copying `sf-cheat.ovl` alone does nothing and NX2-Cheat cannot be opened. You also need **kaiHEN 1.0.0** with the `henAddGameModules` plugin API and its `libkaihen` runtime.
+Without Ultrahand Overlay, copying `sf-cheat.ovl` alone does nothing and NX2-Cheat cannot be opened. You also need **kaiHEN 1.0.0** with the `henAddGameModules` plugin API and its `libkaihen` runtime.
 
 ## Changes
 
@@ -37,7 +35,7 @@ The v1.2.0 package contains only the files changed in this release. The kaiHEN p
 
 ## Install and open
 
-1. Install **nx-ovlloader + Ultrahand Overlay** first (links above). This release zip does not contain them.
+1. Install **Ultrahand Overlay** for Switch 2 first (`sdout-ounce.zip`, link above). This release zip does not contain it.
 2. Extract `NX2-Cheat-v1.2.0.zip` to the SD card root following the table above, keeping the existing `/kaihen/plugins/sfcheat/sfcheat.nso` from v1.1.1+.
 3. Make sure **kaiHEN 1.0.0** is running, then reboot the console or reload HEN so `/switch/.overlays/` is rescanned.
 4. Put cheat files into `/switch/sfcheat/cheats/<Content TID>/` (`.txt`, `.sfce` and/or `.tnx`).
