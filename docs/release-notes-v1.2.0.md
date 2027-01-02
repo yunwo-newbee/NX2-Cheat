@@ -2,7 +2,7 @@
 
 **English** | [简体中文](https://github.com/yunwo-newbee/NX2-Cheat/blob/main/docs/release-notes-v1.2.0.zh-CN.md)
 
-Major UI and compatibility release: the overlay is now a TalNX2-style right-side popup, every subpage in the **Tools** tab stays inside that popup, TalNX2 `.tnx` trainers are supported with detailed diagnostics and robust address/base handling, and touch positioning works in dynamic-resolution games such as Monster Hunter Wilds. Includes the CE/helper fixes developed since v1.1.1.
+Compatibility and reliability release: TalNX2 `.tnx` trainers are supported with detailed diagnostics and robust address/base handling. Includes the CE/helper fixes developed since v1.1.1.
 
 ## Prerequisite — Tesla / Ultrahand overlay environment (NOT included in this release)
 
@@ -16,15 +16,7 @@ Without this plugin/environment, copying `sf-cheat.ovl` alone does nothing and N
 
 ## Changes
 
-- **TalNX2-style right-side popup UI**: transparent background, a rounded gradient title bar (page title + `B 返回` pill), a large rounded translucent glass panel, horizontal rounded group tabs, rounded card rows, right-side value pills and switches; touch tap activates on release, touch drag scrolls the list.
-- **All Tools subpages moved into the popup** (no more jumping back to the old full-screen Tesla list):
-  - CE memory tools: data type, comparison filter, scanning busy page, scan results and result detail
-  - Watch & lock: watch list, watch detail, value editing and status
-  - Pointer scan: setup, target pick, scanning busy page, chain results and chain detail
-  - Adjust cheat values: entry list, TNX/CE detail, value edit, rename, delete and write status
-  - Numeric keypad and name editor now use the same popup frame
-- **Fixed touch offset on dynamic-resolution games** (e.g. Monster Hunter Wilds): the HID touch output range is fixed at `1920x1080` and mapped to the `1280x720` layout; the popup is forced to the right edge on every show (`ult::layerEdge = 832`) and all popup pages subtract that offset before hit-testing, so taps and drags stay accurate after a resolution change.
-- **TalNX2 `.tnx` trainer support**: `.tnx` files in `/switch/sfcheat/cheats/<Content TID>/` are loaded together with `.txt` and `.sfce`; trainer groups, on/off entries and numeric values are shown in the popup, and TNX/CE values can be edited from their rounded value pills.
+- **TalNX2 `.tnx` trainer support**: `.tnx` files in `/switch/sfcheat/cheats/<Content TID>/` are loaded together with `.txt` and `.sfce`; trainer groups, on/off entries and numeric values are listed and can be edited directly in the UI.
 - **TalNX2 engine reliability and diagnostics** (validated on real hardware with Fire Emblem Fortune's Weave `.tnx` trainers):
   - Detailed `tnxdiag` and `codeio` lines are written to `/switch/sfcheat/logs/overlay.log` when trainers are loaded, enabled, or fail.
   - Pattern scanning skips guard/unmapped pages and the helper's own stack/data area, avoiding read errors and false second matches.
