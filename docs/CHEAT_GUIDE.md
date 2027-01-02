@@ -1,127 +1,97 @@
-# SeedFusion 金手指详细教程与命名规范（v1.1.5）
+# NX2-Cheat 金手指教程与命名规范（v1.2.0）
 
-本文覆盖两类金手指：
+NX2-Cheat 是 Switch 2 上的独立游戏内金手指 overlay：由 Tesla 风格弹出层（Ultrahand Overlay + nx-ovlloader）、kaiHEN 1.0.0 插件和注入到游戏进程的内存助手组成。
 
-1. **游戏内实时金手指（libinject Hub + Cheat Engine / SFCE）**：数值搜索、指针扫描、Watch/Lock、跨启动复用；
-2. **Atmosphère / Lichii 原生 `.txt` 金手指**：放在 `SD:/switch/seedswap/cheats/<内容TID>/<BID>.txt`，由 SeedFusion 在游戏内解析执行。
+> **运行前提**：主机必须先安装特斯拉风格弹出层环境（本项目的发布包不包含）：
+> - nx-ovlloader：<https://github.com/ppkantorski/nx-ovlloader>
+> - Ultrahand Overlay：<https://github.com/ppkantorski/Ultrahand-Overlay>
+> - Tesla-Menu 原项目参考：<https://github.com/WerWolv/Tesla-Menu>
+>
+> 同时主机需要运行 **kaiHEN 1.0.0**（含 `henAddGameModules` 插件接口与 `libkaihen` 运行时）。游戏内按住 **ZL + ZR + 十字键下** 呼出 Ultrahand → **Overlays** → **NX2-Cheat**；可用触屏（点按/拖动滚动）或方向键，**A** 确认、**B** 返回。
 
-> 安全提示：默认所有金手指（SFCE 与 native `.txt`）均为**关闭**状态；启动或读档前不会自动套用，只有你在界面里手动开启的条目才会生效。请先备份存档。
+## 一、金手指目录与格式
 
----
-
-## 一、命名规范与命名规则
-
-### 1. 目录规则（只读 `seedswap/cheats`）
-
-所有金手指文件只从下面目录读取，**不会**扫描 `/atmosphere/contents/...`、`/nx2-flow/...` 等其他路径，避免串档：
+所有金手指文件只从下面目录读取，按当前**内容游戏 Title ID** 分目录：
 
 ```text
-SD:/switch/seedswap/cheats/<内容游戏TitleID>/
+SD:/switch/sfcheat/cheats/<内容TID>/
 ```
 
-- `<内容游戏TitleID>`：16 位十六进制内容游戏 ID，例如艾略特 `0400b6302227e000`。
-- 宿主（Switch 2 Edition 外壳，例如 `0400486024dec000`）只是运行容器；SeedFusion 会把宿主 ID 映射到实际内容游戏 ID，**金手指一律保存/读取在内容游戏自己的目录**，宿主换内容游戏不会串读或覆盖。
-- 旧版本误写在宿主 ID 目录的 `ce-slot*.sfce` 不会自动加载，需要时请手动移到对应内容 ID 目录。
+- 同时兼容只读读取旧路径 `SD:/switch/seedswap/cheats/<内容TID>/`（首次打开会把缺失的 `.sfce` / `.txt` 复制到新目录）。
+- 不扫描 `/atmosphere/contents/...` 等其他路径，避免串档。
+- 默认所有条目均为**关闭**状态，只有你在界面里手动开启的条目才会写入内存；重要存档请先备份。
+- 当前只支持 64 位游戏。
 
-### 2. SFCE 文件命名
+支持三类金手指文件：
+
+| 类型 | 路径/来源 | 说明 |
+| --- | --- | --- |
+| **Atmosphère / Lichii 原生 `.txt`** | `/switch/sfcheat/cheats/<内容TID>/*.txt` | 一行一条指令，`[分组名]` 分组；支持常用 8/16/32/64 位读写、寄存器运算、条件、循环和指针链（`580F`/`580F1000`/`780F`/`640F` 等）。按键条件、寄存器保存恢复等控制类指令暂未实现；Switch 2 只执行代码页上的 `04000000` 代码补丁不保证生效。 |
+| **SFCE1 `.sfce`** | `/switch/sfcheat/cheats/<内容TID>/ce-slot1..4.sfce` 及同目录其它 `.sfce` | 游戏内 Cheat Engine 保存的实时配置；支持 10 种数值类型、绝对地址和 1–5 级指针链、可选锁定值；格式详见 `docs/SFCE_FORMAT.md`。 |
+| **TalNX2 `.tnx`** | `/switch/sfcheat/cheats/<内容TID>/*.tnx` | 与 `.txt`、`.sfce` 一起加载；训练器分组、开关项和数值项显示在弹出层中，TNX/CE 数值可直接点右侧圆角数值框修改。 |
+
+**支持的数值类型**：`u32`、`u16`、`u8`、`f32`、`f64`、`u64`、`s32`、`s8`、`s16`、`s64`（SFCE `type` 0–9）。
+
+**加载规则**：
+
+- 只读取当前**内容 TID** 目录，不回退到宿主 TID 目录；找不到目录时界面显示无金手指文件，日志记录 `found=0 no cheat dir`。
+- 同目录的 `.txt`、`.sfce`、`.tnx` 按文件名顺序合并；协议文本预算约 128KB，最多 96 条、256 条 SFCE 记录。
+
+### Native `.txt` 命名
 
 ```text
-ce-slot1.sfce
-ce-slot2.sfce
-ce-slot3.sfce
-ce-slot4.sfce
+SD:/switch/sfcheat/cheats/<内容TID>/<BID>.txt
 ```
 
-- UTF-8 文本、LF 换行，单文件 ≤ 8192 字节。
-- 一个槽位文件可包含多个 `[分组名]`，每个分组是 SeedFusion「金手指内容」里一条可开关条目。
+- `<BID>` 为内容游戏当前版本 Build ID（16 位十六进制，大小写不敏感，推荐大写），如 `E0F3CCFAF50065AE.txt`；也兼容 `cheat_Cheats.txt`。
+- 目录与状态文件：`/switch/sfcheat/state/active.ini`（也兼容旧 `/switch/seedswap/state.ini` 的 `active.<宿主TID>=<内容TID>`）。
 
-### 3. SFCE 分组命名规则
+## 二、界面与基础操作
 
-- 推荐格式：**项目 + 目标值/效果**，例如 `金币9999`、`魔法MAX`、`攻击力`、`移动速度`、`血量MAX`。
-- 允许中文、英文、数字、空格、`-`、`_`；禁止 `[`、`]`、`|`、回车、换行；最多 47 字节 UTF-8。
-- 同一项目修改/更新使用**相同分组名**，`add` 原地更新该分组，不覆盖其它分组。
-- 不同项目必须使用不同分组名。
-- 游戏内 CE 屏幕键盘只支持 `A-Z`、`0-9`、空格、`-`、`_`，建议游戏内先用英文代号（`GOLD`、`MP`、`HP`），保存后在 SeedFusion「模组 → 金手指」按 `X` 改中文名。
-- rename 框留空时，新加入的 watch 使用默认标签 `[unnamed]`，可直接 `add` 保存，方便 `watch all` 后立即保存候选链。
+- 主面板和「工具」栏全部子页都在仿 TalNX2 的**右侧弹出层**内：CE 内存工具、监视与锁定、指针扫描、调整金手指数值、数字键盘和名称编辑器。
+- 触屏：点按触发，拖动滚动列表；方向键/摇杆移动焦点，**A** 切换/确认，**B** 返回。
+- 没有运行游戏时只显示“没有运行游戏”。
 
-### 4. Native `.txt` 命名规则（Atmosphère / Lichii 兼容）
-
-```text
-SD:/switch/seedswap/cheats/<内容游戏TitleID>/<BID>.txt
-```
-
-- `<BID>` 为该内容游戏当前版本的 Build ID（16 位十六进制，大小写不敏感，推荐大写），例如 `E0F3CCFAF50065AE.txt`。
-- 也兼容同目录下的 `cheat_Cheats.txt`（若存在）。
-- 一行一条指令，支持常规 Atmosphere/Lichii 语法（8/16/32/64 位 Load/Store、寄存器运算、条件、按键条件等）；`580F`/`580F1000`/`780F`/`640F` 指针链写法可直接使用。
-- 与 SFCE 一样：`<分组名>` 会显示为可开关条目，**启动时全部关闭**，进游戏后手动开启才写入。
-- 限制：Switch 2 主模块代码页为「只执行、不可读」映射（`prevent_code_reads`），当前版本可正常工作的是数据/指针类条目（如卢比、血量、弹药、魔法等）；`04000000` 代码补丁类条目在只执行代码页上可能写入失败（日志 `write fail`），后续版本处理。
-
----
-
-## 二、安装与进入
-
-1. 确认主机已安装 **kaiHEN 20261219.1**。
-2. 下载 `SeedFusion-v1.1.5.zip` 解压到 SD 卡根目录，覆盖 `SD:/switch/SeedFusion.nro`（`libinject-plugin.nso` 自 v1.1.2 起未变；若你还没装过，请先按 v1.1.2 的安装包放好 `SD:/kaihen/plugins/libinject-plugin/libinject-plugin.nso`）。
-3. 重启一次 Switch。
-4. 在 SeedFusion「模组 → 金手指」开启游戏内实时金手指，并选择热键（默认 `L + ↓`）。
-5. 启动游戏，进入有目标数值的可操作画面（存档内，数值已初始化）。
-6. 按热键打开 Hub → 选择 **Cheat Engine**。
-
----
-
-## 三、基础数值搜索（Value scan）
+### Cheat Engine 数值扫描
 
 1. 记下当前数值（如金币 3660）。
-2. `type` 先选 `u32`（不确定就依次试 `u8/u16/u32/u64/s32/s64/f32/f64`），`compare` 选 `= value`，输入 3660 → `First scan`（分帧扫描不卡游戏）。
-3. 回游戏让数值变化，再回 CE 输入新值 → `Next scan`，重复到剩少量地址。
-4. 结果里点 `use` → 输入目标值 → `write value to selected` 或 `freeze selected`（加入 Watch 并锁定）或 `watch selected`（只监视）。
+2. 在 **Cheat Engine** 选择数据类型（不确定可依次试 `u32`/`u16`/`u8`/`u64`/`s32`/`s64`/`f32`/`f64`）和比较条件，输入当前值 → **First scan**。
+3. 回游戏让数值变化，再输入新值 → **Rescan**，重复到剩少量候选地址。
+4. 打开候选地址可修改并锁定数值、加入监视，或对该地址进行指针扫描。
 
----
+### Watch & Lock
 
-## 四、Watch / Lock 与指针扫描
+- 监视列表显示标签、锁定开关、地址/指针链和当前值；锁定时持续写回设定值，最多 32 项。
+- 失效项会标红，可一键删除全部失效项；重复地址可一键清理重复项。
+- 详情页可将数值项加入金手指列表（`Add to cheat list…`），保存到 `ce-slot1.sfce` 并自动开启。
 
-- 每行显示 `[标签]`、`lock`、地址与当前值（`P 0x...` 为指针链，`addr 0x...` 为绝对地址）、`use / set / del`。
-- `lock` 勾选后持续写回设定值；取消勾选只监视。
-- `delete broken`：删除解析失败/断链的行；`unfreeze all`：全部解锁；`clear watches`：清空；上限 32 条。
-- **Pointer scan**：先找到真实地址，再扫描候选链；`max depth` 1–5（默认 3），`max offset` 默认 `0x4000` 可调大。
-- 绝对地址每次进游戏变化，只当次有效；指针链从模块基址出发，可跨启动复用。
+### 指针扫描
 
-### `watch all` + `delete broken` 找真实指针链（推荐）
+- 在候选地址上选择进行指针扫描；设置 1–5 级深度与最大偏移（`0x100`–`0x10000`），返回最多 64 条链。
+- 指针链结果可查看详情、加入监视/锁定，或加入金手指列表。
+- 绝对地址只在本次游戏进程有效；重启后需使用有效指针链。
 
-1. 第一次进游戏：Value scan 找到目标地址并选中 → Pointer scan（depth 3 / offset 0x4000）→ `find pointers`。
-2. 候选链出来后点 `watch all`：全部候选加入 Watch/Lock，默认不锁定；可先在 rename 填项目名（留空则 `[unnamed]`）。
-3. `Save / reuse (SFCE)` 选槽位 → `add` 保存（如 `appended [unnamed] (16 entries)`）。
-4. 完全退出游戏重进，进入同一可操作画面后打开 CE。
-5. 自动加载后：有效链显示 `P 0x... = 数值`，失效链显示 `P <chain broken> = ??`。
-6. 点 `delete broken` 一次删掉全部断链，并把同一最终地址的多条有效链去重（只留第一条）；同一目标地址可能被扫出多条不同路径（同一锚点/不同偏移），重启后若全部仍有效，`delete broken` 也会把它们折叠成一条，避免列表里一堆同地址项。剩下的就是本次真正有效的指针链（可多重启几次确认稳定），再点 `add` 保存回 slot 文件。
-7. 对保留的真实链勾选 `lock`，输入目标值点 `set`；回 Save 区用相同项目名 `add` 更新保存。
-8. 以后启动游戏，`lock=1` 的真实链会自动锁定写入。
+### TalNX2 `.tnx`
 
----
+- 把 `.tnx` 放入 `/switch/sfcheat/cheats/<内容TID>/`，重新打开 NX2-Cheat 即可与 `.txt`/`.sfce` 一起列出。
+- 分组/开关项可直接切换；数值项点击右侧数值框即可修改。
+- `.tnx` 开启或失败时，详细诊断写入 `/switch/sfcheat/logs/overlay.log`（含 `tnxdiag`、`codeio` 行），便于排查读取/匹配/写入错误。
 
-## 五、SFCE 保存 / 更新 / 重命名 / 删除
+## 三、安装与更新（v1.2.0）
 
-- `add`：只保存标签等于当前 rename 名称的 watch 行；同名更新、新名追加，不动其它分组；留空按 `unnamed`。
-- `load`：立即应用该槽位已开启条目；`wipe`：清空槽位文件；启动时自动加载 4 个槽位中开启的条目。
-- CE 内重命名：rename 输入新名 → 点每行旧 `[标签]` 逐个改名 → 全部改完点 `add` 原地替换旧分组；只改一部分则按新名追加。
-- SeedFusion 主程序「模组 → 金手指」：`A` 开关选中分组；`Y` 全开/全关；`X` 重命名（可中文）；`-` 删除选中分组（确认后 `A` 删除，最后一条会移除空 `.sfce`）。
+1. 先安装 **nx-ovlloader + Ultrahand Overlay**（见文首地址）；本发布包不包含它们。
+2. 将 `NX2-Cheat-v1.2.0.zip` 解压到 SD 卡根目录。v1.2.0 只包含本轮更新的文件：
+   - `switch/sfcheat/attach/core.nso` → `/switch/sfcheat/attach/core.nso`
+   - `switch/.overlays/sf-cheat.ovl` → `/switch/.overlays/sf-cheat.ovl`
+   - kaiHEN 插件 `/kaihen/plugins/sfcheat/sfcheat.nso` 相对 v1.1.1+ 未改动，请保留现有文件。
+3. 确认 **kaiHEN 1.0.0** 正在运行，重启主机或重载 HEN 让 Ultrahand 重新扫描 `/switch/.overlays/`。
+4. 启动内容游戏 → 呼出 Ultrahand → **Overlays** → **NX2-Cheat**，确认界面显示已连接后逐项开关金手指。
 
----
+## 四、常见问题
 
-## 六、Native `.txt` 金手指使用（Atmosphère / Lichii）
-
-1. 在 SeedFusion 里运行一次目标游戏，使 `SD:/switch/seedswap/state.ini` 记录宿主↔内容 ID 与 BID。
-2. 把 `E0F3CCFAF50065AE.txt` 之类文件放到 `SD:/switch/seedswap/cheats/<内容TID>/`（不要放 `/atmosphere/contents/...` 或 `/nx2-flow/...`）。
-3. 重新进入游戏，打开 Hub → Cheat Engine → **Native txt cheats (Atmosphere/Lichii)**。
-4. 所有条目默认关闭，手动点开需要的条目（如 `卢比200`、`妖精弹弓 50`），关闭即停止写入。
-5. 出问题先看同一面板状态行与 Console；可在 PC 端用记事本确认 BID 与文件名字母一致。
-
----
-
-## 七、常见问题
-
-- **第二遍搜索全空**：确认比较方式/新值正确；换 `u8/u16/u32/u64/s32/s64/f32/f64` 都试；部分游戏（如《怪物猎人：荒野》基础金币）有自定义加密换算，后续版本支持。
-- **重启后 `<chain broken> = ??`**：候选链失效，用 `delete broken` 清理后重新扫描。
-- **中文显示 `?`**：游戏内 overlay 仅英数字形，先用英文代号，再在 SeedFusion 主界面 `X` 改中文。
-- **金手指 / 游戏卡顿**：v1.1.2 已关闭游戏内 SD 日志与周期 IPC/读卡轮询，若仍有卡顿请反馈具体间隔与场景。
-- **32 位游戏**：当前实时金手指 overlay 为 64 位，不支持 32 位游戏。
+- **看不到 NX2-Cheat**：确认已装 nx-ovlloader + Ultrahand Overlay、`sf-cheat.ovl` 位于 `/switch/.overlays/`，替换文件后重启主机或重载 HEN。
+- **提示 Incompatible on Switch 2**：确认使用的是本 v1.2.0 包里的 `sf-cheat.ovl`（带 `ULTR2` 签名）。
+- **没有金手指文件**：检查目录是否为 `/switch/sfcheat/cheats/<内容TID>/`，文件是否为 `.txt`、`.sfce` 或 `.tnx`，并查看 `/switch/sfcheat/logs/overlay.log`。
+- **TnX 项提示无效/err=3/4**：查看 `overlay.log` 中对应条目的 `tnxdiag`/`codeio` 行；常见原因是模式未匹配、读取保护页或冻结指针链解析/写入失败。
+- **重启后指针链失效**：绝对地址跨进程会失效，重新扫描有效指针链并删除失效项。
+- **32 位游戏**：不支持。

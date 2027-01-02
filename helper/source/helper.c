@@ -17,13 +17,21 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 
 #define SF_MAGIC 0x3154414548434653ULL /* "SFCHEAT1" little-endian */
-#define SF_VERSION 2u
-#define SF_BUILD_TAG 17u /* logged by the overlay through SfOp_Diag(0xFFFE) */
+#define SF_VERSION 3u
+#define SF_BUILD_TAG 22u /* logged by the overlay through SfOp_Diag(0xFFFE) */
 #define SF_DATA_MAX 1024u
-#define SF_TEXT_MAX 24576
+#define SF_TEXT_MAX 131072 /* v3: room for TalNX2 .tnx trainers (up to 128 KB) */
 #define SF_MAX_ENTRIES 96
+#define SF_MAX_TNX 96
+#define SF_MAX_TNX_VALUES 128
+#define SF_MAX_TNX_ACTS 320
+#define SF_MAX_TNX_FREEZE 160
+#define SF_MAX_TNX_CAVES 192
+#define SF_TNX_PAT_MAX 96
+#define SF_CODE_IO_MAX 0x10000u
 #define SF_MAX_WORDS 4096
 #define SF_MAX_ROOTS 96
 #define SF_MAX_RECS 256
@@ -69,6 +77,11 @@ enum SfOp {
     SfOp_PtrStatus = 31,
     SfOp_WatchAddChain = 29,
     SfOp_WatchChain = 30,
+    /* v3: TalNX2 .tnx trainer support */
+    SfOp_TnxInfo = 32,
+    SfOp_TnxValGet = 33,
+    SfOp_TnxValSet = 34,
+    SfOp_TnxDiag = 35,
 };
 
 typedef struct SfLink {
@@ -85,6 +98,15 @@ typedef struct SfLink {
     u64 args[8];
     u64 rets[8];
     u8 data[SF_DATA_MAX];
+    /* v3: synchronous code read/write service request (helper -> overlay).
+     * state: 0 idle, 1 overlay should read code_addr -> code_buf,
+     *        2 overlay should write code_buf -> code_addr, 3 done (overlay). */
+    u64 code_addr;
+    u64 code_buf;
+    u32 code_state;
+    u32 code_result;
+    u32 code_size;
+    u32 code_pad;
 } SfLink;
 
 __attribute__((used, aligned(64))) static volatile SfLink g_Link = {
@@ -360,7 +382,7 @@ typedef struct {
     u8 enabled;
     u8 code_done;
     u8 last_ok;
-    u8 kind;      /* 0 = native VM text, 1 = SFCE records */
+    u8 kind;      /* 0 = native VM text, 1 = SFCE records, 2 = TalNX2 .tnx */
     u8 kind_set;
     u16 rec_start;
     u16 rec_n;
@@ -368,6 +390,9 @@ typedef struct {
     u32 fail;
     u64 last_addr;
     u64 last_val;
+    u16 tnx_idx;
+    u8 tnx_applied;
+    u8 tnx_err;
 } SfEntry;
 
 /* Parsed SFCE record (one "W|..." line). */
@@ -405,6 +430,223 @@ static u32 g_mask_lo, g_mask_hi;
 static u32 g_interval_ms = 200;
 static u32 g_text_crc;
 static u32 g_supported_n;
+
+/* ---- TalNX2 .tnx trainer data (v3) ---- */
+enum { TnxAct_Patch = 0, TnxAct_Cave = 1, TnxAct_Freeze = 2, TnxAct_Once = 3 };
+enum {
+    TnxErr_None = 0,
+    TnxErr_Bad = 1,
+    TnxErr_Site = 2,
+    TnxErr_Pattern = 3,
+    TnxErr_Read = 4,
+    TnxErr_Write = 5,
+    TnxErr_NoSpace = 6,
+    TnxErr_Move = 7,
+    TnxErr_Mismatch = 8,
+    TnxErr_Pointer = 9,
+    TnxErr_Busy = 10,
+};
+
+typedef struct {
+    u16 key_off, key_len;
+    u16 slot;
+    u8 kind;
+    u8 state; /* 1 = applied */
+    u8 err;
+    u8 pad;
+    u64 site_addr;
+} SfTnxAct;
+
+typedef struct {
+    u8 type; /* 0 u8, 1 u16, 2 u32, 3 u64, 4 s8, 5 s16, 6 s32, 7 s64, 8 f32, 9 f64 */
+    u8 used;
+    u16 pad;
+    u64 bits;
+} SfTnxValue;
+
+typedef struct {
+    u16 act_start, act_count;
+    u16 val_start, val_count;
+} SfTnxCheat;
+
+typedef struct {
+    u64 base;
+    s32 offs[8];
+    u8 depth;
+    u8 type;
+    u8 used;
+    u8 val_ref;
+    u8 val_idx;
+    u8 pad[3];
+    u64 value;
+} SfTnxFreeze;
+
+typedef struct {
+    u8 on;
+    u8 used;
+    u16 nwords;
+    u64 hook;
+    u64 address;
+    u64 alloc_bytes;
+    u64 off_at_ms;
+    u32 original;
+    u32 hash;
+} SfTnxCave;
+
+static SfTnxCheat g_tnx_cheats[SF_MAX_TNX];
+static int g_tnx_n;
+static SfTnxValue g_tnx_vals[SF_MAX_TNX_VALUES];
+static int g_tnx_val_n;
+static SfTnxAct g_tnx_acts[SF_MAX_TNX_ACTS];
+static int g_tnx_act_n;
+static SfTnxFreeze g_tnx_freeze[SF_MAX_TNX_FREEZE];
+static SfTnxCave g_tnx_caves[SF_MAX_TNX_CAVES];
+static bool g_tnx_rpc_tick;
+
+/* v19: last TNX enable/value failure details, queried by overlay through
+ * SfOp_TnxDiag and written to overlay.log. */
+typedef struct {
+    u32 valid;
+    u32 stage;
+    u32 err;
+    u32 kind;
+    u32 act_idx;
+    u32 act_count;
+    u32 pat_len;
+    u32 flags;
+    u32 last_io_op;   /* 1 read, 2 write */
+    u32 last_io_mode; /* 1 direct, 2 service */
+    u32 last_io_res;
+    u32 last_io_size;
+    u32 key_off;
+    u32 key_len;
+    u32 write_size;
+    u32 write_res;
+    u64 entry_idx;
+    u64 tnx_idx;
+    u64 main_start;
+    u64 main_end;
+    u64 site_offset;
+    u64 delta;
+    u64 known_addr;
+    u64 known_probe; /* 0 read fail, 1 match, 2 mismatch */
+    u64 candidate;
+    u64 found_addr;
+    u64 scan_pos;
+    u64 scan_want;
+    u64 scan_end;
+    u64 write_addr;
+    u64 last_io_addr;
+    u32 val_idx;
+    u32 pad1;
+    u64 val_bits;
+} SfTnxDiag;
+static SfTnxDiag g_tnx_diag;
+
+typedef struct {
+    const char* p;
+    int n;
+} TnxSlice;
+
+static int tnxSplit(TnxSlice s, char sep, TnxSlice* out, int max) {
+    int n = 0;
+    int start = 0;
+    for (int i = 0; i <= s.n; i++) {
+        if (i == s.n || s.p[i] == sep) {
+            if (n < max)
+                out[n].p = s.p + start, out[n].n = i - start;
+            n++;
+            start = i + 1;
+        }
+    }
+    return n;
+}
+
+static bool tnxSliceEq(TnxSlice s, const char* lit) {
+    const int n = (int)strlen(lit);
+    return s.n == n && memcmp(s.p, lit, (size_t)n) == 0;
+}
+
+static int tnxTypeFromName(TnxSlice s) {
+    static const char* names[] = {"u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64", "f32", "f64"};
+    for (int i = 0; i < 10; i++)
+        if (tnxSliceEq(s, names[i]))
+            return i;
+    return -1;
+}
+
+static bool tnxParseDouble(TnxSlice s, double* out) {
+    if (s.n <= 0 || s.n >= 63)
+        return false;
+    char buf[64];
+    memcpy(buf, s.p, (size_t)s.n);
+    buf[s.n] = 0;
+    char* end = NULL;
+    const double v = strtod(buf, &end);
+    if (end == buf || *end != 0 || !isfinite(v))
+        return false;
+    *out = v;
+    return true;
+}
+
+static u64 tnxFromDouble(u8 type, double value) {
+    static const u8 sizes[10] = {1, 2, 4, 8, 1, 2, 4, 8, 4, 8};
+    u64 bits = 0;
+    if (type == 8) {
+        const float f = (float)value;
+        memcpy(&bits, &f, 4);
+    } else if (type == 9) {
+        memcpy(&bits, &value, 8);
+    } else {
+        bits = value < 0 ? (u64)(s64)value : (u64)value;
+        const u32 size = sizes[type];
+        if (size < 8)
+            bits &= (1ull << (size * 8)) - 1;
+    }
+    return bits;
+}
+
+/* Parse a tnx value literal ("123", "-1.5", ...) for a type id. */
+static bool tnxParseNumberBits(u8 type, TnxSlice text, u64* out) {
+    if (text.n <= 0 || text.n >= 63)
+        return false;
+    char buf[64];
+    memcpy(buf, text.p, (size_t)text.n);
+    buf[text.n] = 0;
+    if (type == 3 || type == 7) {
+        char* end = NULL;
+        u64 v;
+        if (buf[0] == '-')
+            v = (u64)strtoll(buf, &end, 10);
+        else
+            v = strtoull(buf, &end, 10);
+        if (end == buf || *end != 0)
+            return false;
+        *out = v;
+        return true;
+    }
+    double d = 0;
+    if (!tnxParseDouble(text, &d))
+        return false;
+    *out = tnxFromDouble(type, d);
+    return true;
+}
+
+static bool tnxParseValueLine(TnxSlice val, u8* outType, u64* outBits) {
+    TnxSlice f[8];
+    const int nf = tnxSplit(val, ';', f, 8);
+    if (nf != 5)
+        return false;
+    const int type = tnxTypeFromName(f[1]);
+    if (type < 0)
+        return false;
+    u64 bits = 0;
+    if (!tnxParseNumberBits((u8)type, f[2], &bits))
+        return false;
+    *outType = (u8)type;
+    *outBits = bits;
+    return true;
+}
 
 static int hexVal(int c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -494,6 +736,7 @@ static SfEntry* newEntry(const char* name, int nl) {
 /* Accepts both formats in one buffer:
  *   Atmosphere native txt   -> "[name]" + hex code words
  *   SeedFusion SFCE1        -> "SFCE1" + "[name]" + "W|on|ptr|type|..."
+ *   TalNX2 trainer          -> marked by the overlay as ";!tnx" ... ";!tnx-end"
  * A group's kind is decided by its first content line. */
 static void parseText(u32 len) {
     if (len > SF_TEXT_MAX)
@@ -503,13 +746,114 @@ static void parseText(u32 len) {
     g_word_n = 0;
     g_entry_n = 0;
     g_rec_n = 0;
+    g_tnx_n = 0;
+    g_tnx_val_n = 0;
+    g_tnx_act_n = 0;
     int cur = -1; /* current entry index */
+    int tnx_cur = -1;
+    bool tnx_mode = false;
     u32 i = 0;
     while (i < len && g_entry_n < SF_MAX_ENTRIES) {
         while (i < len && (g_text[i] == ' ' || g_text[i] == '\t' || g_text[i] == '\r' || g_text[i] == '\n'))
             i++;
         if (i >= len)
             break;
+        if (g_text[i] == ';' && i + 9 <= len && !memcmp(g_text + i, ";!tnx-end", 9)) {
+            tnx_mode = false;
+            tnx_cur = -1;
+            while (i < len && g_text[i] != '\n')
+                i++;
+            continue;
+        }
+        if (g_text[i] == ';' && i + 5 <= len && !memcmp(g_text + i, ";!tnx", 5)) {
+            tnx_mode = true;
+            tnx_cur = -1;
+            cur = -1;
+            while (i < len && g_text[i] != '\n')
+                i++;
+            continue;
+        }
+        if (tnx_mode) {
+            const u32 ls = i;
+            while (i < len && g_text[i] != '\n')
+                i++;
+            u32 le = i;
+            while (le > ls && (g_text[le - 1] == '\r' || g_text[le - 1] == ' ' || g_text[le - 1] == '\t'))
+                le--;
+            TnxSlice line = {g_text + ls, (int)(le - ls)};
+            if (line.n <= 0 || line.p[0] == '#')
+                continue;
+            if (line.n >= 2 && line.p[0] == '[' && line.p[line.n - 1] == ']') {
+                int idx = g_entry_n;
+                if (!newEntry("", 0))
+                    break;
+                SfEntry* e = &g_entries[idx];
+                e->kind = 2;
+                e->kind_set = 1;
+                e->supported = 1;
+                cur = idx;
+                tnx_cur = -1;
+                if (g_tnx_n < SF_MAX_TNX) {
+                    SfTnxCheat* tc = &g_tnx_cheats[g_tnx_n];
+                    memset(tc, 0, sizeof(*tc));
+                    tc->act_start = (u16)g_tnx_act_n;
+                    tc->val_start = (u16)g_tnx_val_n;
+                    e->tnx_idx = (u16)g_tnx_n;
+                    tnx_cur = g_tnx_n;
+                    g_tnx_n++;
+                } else {
+                    e->supported = 0;
+                }
+                continue;
+            }
+            int eq = -1;
+            for (int k = 0; k < line.n; k++)
+                if (line.p[k] == '=') {
+                    eq = k;
+                    break;
+                }
+            if (eq < 0 || tnx_cur < 0 || cur < 0)
+                continue; /* file header or unrelated line */
+            TnxSlice key = {line.p, eq};
+            TnxSlice val = {line.p + eq + 1, line.n - eq - 1};
+            SfEntry* e = &g_entries[cur];
+            SfTnxCheat* tc = &g_tnx_cheats[tnx_cur];
+            if (tnxSliceEq(key, "name")) {
+                char* dst = g_names[cur];
+                int k = 0;
+                for (int j = 0; j < val.n && k < 63; j++)
+                    dst[k++] = val.p[j];
+                dst[k] = 0;
+            } else if (tnxSliceEq(key, "value")) {
+                u8 type = 0;
+                u64 bits = 0;
+                if (tnxParseValueLine(val, &type, &bits) && g_tnx_val_n < SF_MAX_TNX_VALUES &&
+                    tc->val_count < 31) {
+                    SfTnxValue* v = &g_tnx_vals[g_tnx_val_n++];
+                    v->type = type;
+                    v->used = 1;
+                    v->bits = bits;
+                    tc->val_count++;
+                }
+            } else if (tnxSliceEq(key, "patch") || tnxSliceEq(key, "cave") ||
+                       tnxSliceEq(key, "freeze") || tnxSliceEq(key, "once")) {
+                if (g_tnx_act_n < SF_MAX_TNX_ACTS) {
+                    SfTnxAct* a = &g_tnx_acts[g_tnx_act_n++];
+                    memset(a, 0, sizeof(*a));
+                    a->kind = tnxSliceEq(key, "patch")  ? TnxAct_Patch
+                              : tnxSliceEq(key, "cave") ? TnxAct_Cave
+                              : tnxSliceEq(key, "freeze") ? TnxAct_Freeze
+                                                          : TnxAct_Once;
+                    a->key_off = (u16)(val.p - g_text);
+                    a->key_len = (u16)val.n;
+                    a->slot = 0xFFFF;
+                    tc->act_count++;
+                } else {
+                    e->supported = 0;
+                }
+            }
+            continue;
+        }
         if (g_text[i] == ';' || g_text[i] == '#' ||
             (g_text[i] == '/' && i + 1 < len && g_text[i + 1] == '/') ||
             (g_text[i] == 'S' && i + 4 < len && !memcmp(g_text + i, "SFCE1", 5))) {
@@ -653,6 +997,11 @@ static void parseText(u32 len) {
     for (int k = 0; k < g_entry_n; k++) {
         if (g_entries[k].kind == 1)
             g_entries[k].supported = 1;
+        else if (g_entries[k].kind == 2) {
+            const u16 ti = g_entries[k].tnx_idx;
+            g_entries[k].supported =
+                (ti < (u16)g_tnx_n && g_tnx_cheats[ti].act_count > 0) ? 1 : 0;
+        }
     }
 }
 
@@ -1293,6 +1642,8 @@ static u64 g_cand_base[SF_MAX_CODE_BASES];
 static int g_cand_score[SF_MAX_CODE_BASES];
 static int g_cand_n;
 
+static int tnxScoreBase(u64 base);
+
 static void selectMainBase(void) {
     const u64 self = (u64)(uintptr_t)&kaihenModuleObject;
     u64 self_base = 0;
@@ -1313,6 +1664,10 @@ static void selectMainBase(void) {
         if (self_base && base == self_base)
             continue; /* our own module is never the game's main */
         int score = dryScoreBase(base);
+        /* TalNX2 .tnx entries carry their own site offsets: validate each
+         * candidate base against them so TNX-only sessions still pick the
+         * real module base instead of an earlier tiny code mapping. */
+        score += tnxScoreBase(base) * 8;
         /* the game's own .text is mapped as MemType_CodeStatic */
         if (regionTypeAt(base) == MemType_CodeStatic)
             score += 4;
@@ -1356,6 +1711,8 @@ static void selectMainBase(void) {
 static bool entrySupported(const SfEntry* en) {
     if (en->kind == 1)
         return en->rec_n > 0; /* SFCE group: resolved per record at runtime */
+    if (en->kind == 2)
+        return en->tnx_idx < (u16)g_tnx_n && g_tnx_cheats[en->tnx_idx].act_count > 0;
     u32 ip = 0;
     int guard = 0;
     while (ip < en->count && guard++ < SF_MAX_WORDS) {
@@ -2352,11 +2709,1309 @@ static void tickWatches(void) {
 /* Tick loop                                                           */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* TalNX2 .tnx trainer engine (v3)                                     */
+/* ------------------------------------------------------------------ */
+
+static u8 g_code_io[SF_CODE_IO_MAX] __attribute__((aligned(64)));
+static u32 g_tnx_words[0x1000];
+static u8 g_tnx_off[0x1000];
+static u8 g_tnx_on[0x1000];
+static u8 g_tnx_now[0x1000];
+static u8 g_tnx_scan[0x4000];
+
+static bool tnxCodeDirectOk(u64 addr, u32 size) {
+    if (!size)
+        return true;
+    const u64 end = addr + size;
+    if (end < addr)
+        return false;
+    u64 a = addr & ~0xFFFull;
+    for (int guard = 0; guard < SF_QUERY_GUARD && a < end; guard++) {
+        MemoryInfo mi;
+        if (!queryMem(a, &mi) || mi.type == MemType_Unmapped)
+            return false;
+        if ((mi.perm & Perm_R) == 0)
+            return false;
+        const u64 re = mi.addr + mi.size;
+        if (re <= a)
+            return false;
+        a = re;
+    }
+    return a >= end;
+}
+
+/* Ask the overlay (which holds the ro:dmnt handle) to do one synchronous
+ * code read/write. Only called while the overlay is inside an op wait. */
+static bool tnxCodeService(u32 state, u64 addr, u32 size) {
+    g_tnx_diag.last_io_op = state;
+    g_tnx_diag.last_io_mode = 2;
+    g_tnx_diag.last_io_addr = addr;
+    g_tnx_diag.last_io_size = size;
+    g_tnx_diag.last_io_res = 0;
+    __atomic_store_n(&g_Link.code_addr, addr, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_Link.code_buf, (u64)(uintptr_t)g_code_io, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_Link.code_result, 0xFFFFFFFFu, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_Link.code_size, size, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_Link.code_state, state, __ATOMIC_RELEASE);
+    const u64 t0 = svcGetSystemTick();
+    const u64 timeout = 19200ull * 4000ull; /* 4 s */
+    while (__atomic_load_n(&g_Link.code_state, __ATOMIC_ACQUIRE) != 3u) {
+        if (svcGetSystemTick() - t0 > timeout) {
+            __atomic_store_n(&g_Link.code_state, 0, __ATOMIC_RELEASE);
+            g_tnx_diag.last_io_res = 0xFFFFFFFEu; /* timeout */
+            return false;
+        }
+        svcSleepThread(200000ull);
+    }
+    const u32 res = __atomic_load_n(&g_Link.code_result, __ATOMIC_RELAXED);
+    g_tnx_diag.last_io_res = res;
+    __atomic_store_n(&g_Link.code_state, 0, __ATOMIC_RELEASE);
+    return res == 0;
+}
+
+static bool tnxCodeRead(u64 addr, void* out, u32 size) {
+    if (!size)
+        return true;
+    if (tnxCodeDirectOk(addr, size)) {
+        g_tnx_diag.last_io_op = 1;
+        g_tnx_diag.last_io_mode = 1;
+        g_tnx_diag.last_io_addr = addr;
+        g_tnx_diag.last_io_size = size;
+        g_tnx_diag.last_io_res = 0;
+        memcpy(out, (const void*)(uintptr_t)addr, size);
+        return true;
+    }
+    u32 off = 0;
+    while (off < size) {
+        u32 chunk = size - off;
+        if (chunk > SF_CODE_IO_MAX)
+            chunk = SF_CODE_IO_MAX;
+        if (!tnxCodeService(1, addr + off, chunk))
+            return false;
+        memcpy((u8*)out + off, g_code_io, chunk);
+        off += chunk;
+    }
+    return true;
+}
+
+static bool tnxCodeWrite(u64 addr, const void* data, u32 size) {
+    u32 off = 0;
+    while (off < size) {
+        u32 chunk = size - off;
+        if (chunk > SF_CODE_IO_MAX)
+            chunk = SF_CODE_IO_MAX;
+        memcpy(g_code_io, (const u8*)data + off, chunk);
+        if (!tnxCodeService(2, addr + off, chunk)) {
+            g_tnx_diag.write_addr = addr + off;
+            g_tnx_diag.write_size = chunk;
+            g_tnx_diag.write_res = g_tnx_diag.last_io_res;
+            return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+static u32 tnxTypeSize(u8 type) {
+    static const u8 sizes[10] = {1, 2, 4, 8, 1, 2, 4, 8, 4, 8};
+    return type < 10 ? sizes[type] : 0;
+}
+
+static u32 tnxWordSize(u8 type) { return tnxTypeSize(type) == 8 ? 8 : 4; }
+
+static u64 tnxWordBits(u8 type, u64 bits) {
+    if (type == 4) /* s8 */
+        return (u64)(s64)(s8)bits;
+    if (type == 5) /* s16 */
+        return (u64)(s64)(s16)bits;
+    return bits;
+}
+
+static u64 tnxNowMs(void) { return svcGetSystemTick() / 19200ull; }
+
+static bool tnxHexU64(TnxSlice s, u64* out) {
+    if (s.n <= 0 || s.n > 17)
+        return false;
+    bool neg = false;
+    int i = 0;
+    if (s.p[0] == '-') {
+        neg = true;
+        i = 1;
+    }
+    if (i >= s.n)
+        return false;
+    u64 v = 0;
+    for (; i < s.n; i++) {
+        const int d = hexVal((unsigned char)s.p[i]);
+        if (d < 0)
+            return false;
+        v = (v << 4) | (u64)d;
+    }
+    *out = neg ? (u64)(-(s64)v) : v;
+    return true;
+}
+
+static bool tnxParseHexBytes(TnxSlice s, u8* out, u32 max, u32* outLen) {
+    if (s.n <= 0 || (s.n & 1) || (u32)(s.n / 2) > max)
+        return false;
+    const u32 n = (u32)(s.n / 2);
+    for (u32 i = 0; i < n; i++) {
+        const int hi = hexVal((unsigned char)s.p[i * 2]);
+        const int lo = hexVal((unsigned char)s.p[i * 2 + 1]);
+        if (hi < 0 || lo < 0)
+            return false;
+        out[i] = (u8)((hi << 4) | lo);
+    }
+    *outLen = n;
+    return true;
+}
+
+typedef struct {
+    s64 offset;
+    s64 delta;
+    u8 has_pat;
+    u8 pat[SF_TNX_PAT_MAX];
+    u8 mask[SF_TNX_PAT_MAX];
+    int pat_len;
+} TnxSite;
+
+static bool tnxParsePattern(TnxSlice s, TnxSite* out) {
+    int n = 0;
+    int i = 0;
+    while (i < s.n) {
+        while (i < s.n && (s.p[i] == ' ' || s.p[i] == '\t'))
+            i++;
+        if (i >= s.n)
+            break;
+        int st = i;
+        while (i < s.n && s.p[i] != ' ' && s.p[i] != '\t')
+            i++;
+        const int tl = i - st;
+        if (n >= SF_TNX_PAT_MAX)
+            return false;
+        if ((tl == 2 && s.p[st] == '?' && s.p[st + 1] == '?') || (tl == 1 && s.p[st] == '?')) {
+            out->pat[n] = 0;
+            out->mask[n] = 0;
+        } else if (tl == 2) {
+            const int hi = hexVal((unsigned char)s.p[st]);
+            const int lo = hexVal((unsigned char)s.p[st + 1]);
+            if (hi < 0 || lo < 0)
+                return false;
+            out->pat[n] = (u8)((hi << 4) | lo);
+            out->mask[n] = 0xFF;
+        } else {
+            return false;
+        }
+        n++;
+    }
+    if (n <= 0)
+        return false;
+    out->has_pat = 1;
+    out->pat_len = n;
+    return true;
+}
+
+static bool tnxParseSite(TnxSlice s, TnxSite* out) {
+    TnxSlice f[4];
+    memset(out, 0, sizeof(*out));
+    const int nf = tnxSplit(s, '|', f, 4);
+    if (nf != 1 && nf != 3)
+        return false;
+    u64 off = 0;
+    if (!tnxHexU64(f[0], &off))
+        return false;
+    out->offset = (s64)off;
+    if (nf == 3) {
+        if (!tnxParsePattern(f[1], out))
+            return false;
+        u64 delta = 0;
+        if (!tnxHexU64(f[2], &delta))
+            return false;
+        out->delta = (s64)delta;
+    }
+    return true;
+}
+
+static void tnxMainRange(u64* start, u64* end) {
+    u64 s = g_main_base;
+    u64 e = g_main_base;
+    if (!s) {
+        *start = *end = 0;
+        return;
+    }
+    u64 a = s;
+    for (int guard = 0; guard < SF_QUERY_GUARD; guard++) {
+        MemoryInfo mi;
+        if (!queryMem(a, &mi))
+            break;
+        const bool code = (mi.type == MemType_CodeStatic || mi.type == MemType_CodeMutable ||
+                           mi.type == 8 || mi.type == 9);
+        if (!code)
+            break;
+        if (a == s) {
+            s = mi.addr;
+            e = mi.addr + mi.size;
+            if (s > g_main_base)
+                s = g_main_base;
+        } else {
+            if (mi.addr != e)
+                break;
+            e = mi.addr + mi.size;
+        }
+        if (e <= a)
+            break;
+        a = e;
+    }
+    *start = s;
+    *end = e;
+}
+
+/* Direct readable probe used only for base scoring (no service round-trip). */
+static bool tnxScoreRead(u64 addr, void* out, u32 size) {
+    MemoryInfo mi;
+    if (!rangeFits(addr, size, &mi))
+        return false;
+    if (mi.type == MemType_Unmapped || (mi.perm & Perm_R) == 0)
+        return false;
+    memcpy(out, (const void*)(uintptr_t)addr, size);
+    return true;
+}
+
+/* Count how many .tnx sites/pointer chains validate against a candidate base. */
+static int tnxScoreBase(u64 base) {
+    if (!g_tnx_n || !g_tnx_act_n)
+        return 0;
+    int hits = 0;
+    for (int ci = 0; ci < g_tnx_n; ci++) {
+        const SfTnxCheat* tc = &g_tnx_cheats[ci];
+        for (u16 i = 0; i < tc->act_count; i++) {
+            const SfTnxAct* act = &g_tnx_acts[tc->act_start + i];
+            if (act->key_len == 0 || act->key_off >= SF_TEXT_MAX)
+                continue;
+            TnxSlice s = {g_text + act->key_off, act->key_len};
+            TnxSlice f[6];
+            const int nf = tnxSplit(s, ';', f, 6);
+            if (act->kind == TnxAct_Patch) {
+                if (nf != 3)
+                    continue;
+                TnxSite site;
+                if (!tnxParseSite(f[0], &site))
+                    continue;
+                u8 a[64], b[64];
+                u32 al = 0, bl = 0;
+                if (!tnxParseHexBytes(f[1], a, sizeof(a), &al) ||
+                    !tnxParseHexBytes(f[2], b, sizeof(b), &bl))
+                    continue;
+                u8 got[64];
+                const u64 addr = (u64)((s64)base + site.offset);
+                u32 n = al > bl ? al : bl;
+                if (n == 0 || n > sizeof(got) || !tnxScoreRead(addr, got, n))
+                    continue;
+                if (memcmp(got, a, al) == 0 || memcmp(got, b, bl) == 0)
+                    hits++;
+            } else if (act->kind == TnxAct_Cave) {
+                if (nf != 5)
+                    continue;
+                TnxSite site;
+                if (!tnxParseSite(f[0], &site))
+                    continue;
+                u64 expected = 0;
+                if (!tnxHexU64(f[1], &expected))
+                    continue;
+                u32 got = 0;
+                const u64 addr = (u64)((s64)base + site.offset);
+                if (tnxScoreRead(addr, &got, 4) && got == (u32)expected)
+                    hits++;
+            } else if (act->kind == TnxAct_Freeze || act->kind == TnxAct_Once) {
+                if (nf != 4)
+                    continue;
+                u64 off = 0;
+                if (!tnxHexU64(f[0], &off))
+                    continue;
+                TnxSlice ch[9];
+                const int no = f[1].n > 0 ? tnxSplit(f[1], ',', ch, 9) : 0;
+                const u64 addr = (u64)((s64)base + (s64)off);
+                if (no <= 0) {
+                    const int type = tnxTypeFromName(f[2]);
+                    const u32 sz = type >= 0 ? tnxTypeSize((u8)type) : 0;
+                    MemoryInfo mi;
+                    if (sz && rangeFits(addr, sz, &mi) && mi.type != MemType_Unmapped &&
+                        (mi.perm & Perm_W))
+                        hits++;
+                } else {
+                    u64 v = 0;
+                    if (tnxScoreRead(addr, &v, 8) && looksLikePointer(v))
+                        hits++;
+                }
+            }
+        }
+    }
+    return hits;
+}
+
+/* Returns 0 = ok (found maybe 0), TnxErr_Read, or TnxErr_Pattern if multiple. */
+static int tnxPatternFind(const TnxSite* site, u64* found) {
+    *found = 0;
+    u64 start = 0, end = 0;
+    tnxMainRange(&start, &end);
+    g_tnx_diag.main_start = start;
+    g_tnx_diag.main_end = end;
+    g_tnx_diag.pat_len = (u32)site->pat_len;
+    g_tnx_diag.scan_pos = start;
+    g_tnx_diag.scan_end = end;
+    g_tnx_diag.scan_want = 0;
+    g_tnx_diag.found_addr = 0;
+    if (!start || end <= start) {
+        g_tnx_diag.stage = 6;
+        return TnxErr_Site;
+    }
+    const int plen = site->pat_len;
+    /* Never scan the helper's own resident data/BSS region or its stack:
+     * they contain g_tnx_scan and the local TnxSite copy (pat/mask), so the
+     * scanner would otherwise find its own pattern bytes as a fake second
+     * match. */
+    const u64 self_lo = (u64)(uintptr_t)&g_tnx_scan;
+    const u64 self_hi = self_lo + sizeof(g_tnx_scan);
+    const u64 stack_probe = (u64)(uintptr_t)site;
+    u64 pos = start;
+    u32 scanned = 0;
+    u32 failed = 0;
+    /* Walk memory regions inside main: guard/unmapped gaps are skipped
+     * instead of aborting the whole scan (ro:dmnt refuses such pages). */
+    while (pos < end) {
+        MemoryInfo mi;
+        if (!queryMem(pos, &mi)) {
+            const u64 next = (pos + 0x1000ull) & ~0xFFFull;
+            if (next <= pos)
+                break;
+            pos = next;
+            continue;
+        }
+        const u64 rend = (mi.addr + mi.size < end) ? (mi.addr + mi.size) : end;
+        if (rend <= pos)
+            break;
+        if ((pos < self_hi && rend > self_lo) ||
+            (stack_probe >= pos && stack_probe < rend)) {
+            pos = rend;
+            continue;
+        }
+        const bool code = (mi.type == MemType_CodeStatic || mi.type == MemType_CodeMutable ||
+                           mi.type == 8 || mi.type == 9);
+        const bool maybe_readable = (mi.perm & (Perm_R | Perm_W | Perm_X)) != 0;
+        if (!code || !maybe_readable) {
+            pos = rend;
+            continue;
+        }
+        u64 rp = pos;
+        while (rp + (u64)plen <= rend) {
+            u32 want = (u32)((rend - rp) < 0x4000 ? (rend - rp) : 0x4000);
+            if (want < (u32)plen)
+                break;
+            g_tnx_diag.stage = 6;
+            g_tnx_diag.scan_pos = rp;
+            g_tnx_diag.scan_want = want;
+            g_tnx_diag.scan_end = rend;
+            if (!tnxCodeRead(rp, g_tnx_scan, want)) {
+                failed++;
+                g_tnx_diag.flags |= 1u << 4; /* some scan chunk read failed */
+                break; /* region is not readable as a whole; skip to next one */
+            }
+            scanned += want;
+            for (u32 i = 0; i + (u32)plen <= want; i++) {
+                bool ok = true;
+                for (int k = 0; k < plen; k++) {
+                    if (site->mask[k] && g_tnx_scan[i + (u32)k] != site->pat[k]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok)
+                    continue;
+                if (!*found) {
+                    *found = rp + i;
+                    g_tnx_diag.found_addr = *found;
+                } else {
+                    g_tnx_diag.candidate = rp + i; /* second match */
+                    g_tnx_diag.flags |= 1u << 3; /* at least two matches */
+                    g_tnx_diag.stage = 7;
+                    return TnxErr_Pattern; /* ambiguous */
+                }
+            }
+            if (rp + want >= rend)
+                break;
+            const u32 step = want - (u32)plen + 1;
+            if (step == 0)
+                break;
+            rp += step;
+        }
+        pos = rend;
+    }
+    if (!*found) {
+        g_tnx_diag.stage = 7;
+        if (scanned == 0 && failed > 0)
+            return TnxErr_Read;
+    }
+    return 0;
+}
+
+/* 0 = read fail, 1 = matches expected, 2 = readable but neither a nor b. */
+static u8 tnxBytesRight(u64 addr, const u8* a, u32 alen, const u8* b, u32 blen) {
+    u32 len = alen;
+    if (blen > len)
+        len = blen;
+    if (len == 0 || len > sizeof(g_tnx_now))
+        return 0;
+    if (!tnxCodeRead(addr, g_tnx_now, len))
+        return 0;
+    if (a && memcmp(g_tnx_now, a, alen) == 0)
+        return 1;
+    if (b && memcmp(g_tnx_now, b, blen) == 0)
+        return 1;
+    return 2;
+}
+
+static u8 tnxFindSite(const TnxSite* site, const u8* a, u32 alen, const u8* b, u32 blen,
+                      u64* outAddr) {
+    *outAddr = 0;
+    g_tnx_diag.stage = 5;
+    g_tnx_diag.site_offset = (u64)site->offset;
+    g_tnx_diag.delta = (u64)site->delta;
+    g_tnx_diag.pat_len = (u32)site->pat_len;
+    if (site->has_pat)
+        g_tnx_diag.flags |= 1u << 0; /* has pattern */
+    tnxMainRange(&g_tnx_diag.main_start, &g_tnx_diag.main_end);
+    if (!g_main_base)
+        return TnxErr_Site;
+    const u64 known = (u64)((s64)g_main_base + site->offset);
+    g_tnx_diag.known_addr = known;
+    const u8 kp = tnxBytesRight(known, a, alen, b, blen);
+    g_tnx_diag.known_probe = kp;
+    if (kp == 1) {
+        g_tnx_diag.found_addr = known;
+        *outAddr = known;
+        return TnxErr_None;
+    }
+    if (kp == 0)
+        g_tnx_diag.flags |= 1u << 1; /* known read failed */
+    else
+        g_tnx_diag.flags |= 1u << 2; /* known readable mismatch */
+    if (!site->has_pat) {
+        g_tnx_diag.stage = 5;
+        return TnxErr_Mismatch;
+    }
+    u64 found = 0;
+    const int r = tnxPatternFind(site, &found);
+    if (r != 0)
+        return (u8)r;
+    if (!found) {
+        g_tnx_diag.stage = 7;
+        g_tnx_diag.flags |= 1u << 5; /* pattern not found */
+        return TnxErr_Pattern;
+    }
+    const u64 cand = (u64)((s64)found + site->delta);
+    g_tnx_diag.candidate = cand;
+    const u8 cp = tnxBytesRight(cand, a, alen, b, blen);
+    if (cp != 1) {
+        if (cp == 0)
+            g_tnx_diag.flags |= 1u << 6; /* candidate read failed */
+        else
+            g_tnx_diag.flags |= 1u << 8; /* candidate readable mismatch */
+        g_tnx_diag.stage = 7;
+        return TnxErr_Mismatch;
+    }
+    g_tnx_diag.found_addr = cand;
+    *outAddr = cand;
+    return TnxErr_None;
+}
+
+static bool tnxReachable(u64 from, u64 to) {
+    const s64 distance = (s64)(to - from);
+    return distance >= -0x8000000ll && distance < 0x8000000ll;
+}
+
+static bool tnxMakeJump(u32* out, u64 from, u64 to, bool is_call) {
+    *out = (is_call ? 0x94000000u : 0x14000000u) |
+           ((u32)((u64)((s64)(to - from) >> 2)) & 0x3FFFFFFu);
+    return tnxReachable(from, to);
+}
+
+static s64 tnxGetNumber(u32 code, int first_bit, int bits) {
+    return (s64)((u64)code << (64 - first_bit - bits)) >> (64 - bits);
+}
+
+/* Three words that do the same as the instruction at from, then continue at next. */
+static bool tnxMove(u32 out[3], u32 code, u64 from, u64 to, u64 next) {
+    const u32 nop = 0xD503201Fu;
+    out[0] = out[1] = out[2] = nop;
+    if ((code & 0xFC000000u) == 0x14000000u) /* b */
+        return tnxMakeJump(&out[0], to, from + (u64)(tnxGetNumber(code, 0, 26) * 4), false);
+    if ((code & 0xFC000000u) == 0x94000000u) /* bl: comes back to the second word */
+        return tnxMakeJump(&out[0], to, from + (u64)(tnxGetNumber(code, 0, 26) * 4), true) &&
+               tnxMakeJump(&out[1], to + 4, next, false);
+    out[0] = code;
+    const bool is_test = (code & 0x7E000000u) == 0x36000000u; /* tbz / tbnz */
+    if (is_test || (code & 0x7E000000u) == 0x34000000u ||
+        (code & 0xFF000000u) == 0x54000000u) { /* cbz/cbnz, b.cond */
+        const int bits = is_test ? 14 : 19;
+        out[0] = (code & ~(((1u << bits) - 1u) << 5)) | (2u << 5);
+        if (!tnxMakeJump(&out[2], to + 8, from + (u64)(tnxGetNumber(code, 5, bits) * 4), false))
+            return false;
+    } else if ((code & 0x9F000000u) == 0x90000000u) { /* adrp */
+        const s64 pages = tnxGetNumber(code, 5, 19) * 4 + (s64)((code >> 29) & 3) +
+                          (s64)(from >> 12) - (s64)(to >> 12);
+        if (pages < -0x100000 || pages >= 0x100000)
+            return false;
+        out[0] = (code & 0x9F00001Fu) | ((u32)(pages & 3) << 29) |
+                 ((u32)((pages >> 2) & 0x7FFFF) << 5);
+    } else if ((code & 0x9F000000u) == 0x10000000u ||
+               (code & 0x3B000000u) == 0x18000000u) {
+        /* adr / literal loads need 8 more bytes; not supported for cave originals */
+        return false;
+    }
+    return tnxMakeJump(&out[1], to + 4, next, false);
+}
+
+static bool tnxIsInExclusive(u64 address) {
+    u32 words[32];
+    memset(words, 0, sizeof(words));
+    if (!tnxCodeRead(address - sizeof(words), words, sizeof(words))) {
+        for (int i = 1; i <= 32; i++) {
+            if (!tnxCodeRead(address - (u64)i * 4, &words[32 - i], 4))
+                break;
+        }
+    }
+    for (int i = 1; i <= 32; i++) {
+        const u32 code = words[32 - i];
+        if (code == 0)
+            return false;
+        if (code == 0xD65F03C0u) /* ret */
+            return false;
+        if ((code & 0x3F000000u) == 0x08000000u && (code & 0x00A00000u) == 0)
+            return ((code >> 22) & 1) != 0;
+    }
+    return false;
+}
+
+/* Find a zero-filled tail in an executable code region within +/-128 MB of hook. */
+static bool tnxFindCaveSpace(u64 hook, u32 bytes, u64* outAddr) {
+    u64 addr = 0x1000;
+    for (int guard = 0; guard < SF_QUERY_GUARD; guard++) {
+        MemoryInfo mi;
+        u32 page = 0;
+        if (R_FAILED(svcQueryMemory(&mi, &page, addr)))
+            break;
+        if (mi.size == 0) {
+            addr = (addr + 0x1000) & ~0xFFFull;
+            if (addr <= 0x1000)
+                break;
+            continue;
+        }
+        const u64 rend = mi.addr + mi.size;
+        if ((mi.type == MemType_CodeStatic || mi.type == 8) && (mi.perm & Perm_X) &&
+            tnxReachable(hook, mi.addr) && tnxReachable(mi.addr, hook + 4)) {
+            const u64 span = rend - mi.addr < 0x1000 ? rend - mi.addr : 0x1000;
+            const u64 tailStart = rend - span;
+            u32 cnt = (u32)(span / 4);
+            if (cnt > 0x400)
+                cnt = 0x400;
+            if (cnt > 0 && tnxCodeRead(tailStart, g_tnx_words, cnt * 4)) {
+                u32 zeros = 0;
+                while (zeros < cnt && g_tnx_words[cnt - 1 - zeros] == 0)
+                    zeros++;
+                if (zeros * 4 >= bytes + 80) {
+                    u64 start = rend - (u64)zeros * 4;
+                    u64 cand = (start + 16 + 63) & ~63ull;
+                    /* skip areas already used by other caves */
+                    for (int pass = 0; pass < SF_MAX_TNX_CAVES; pass++) {
+                        bool moved = false;
+                        for (int c = 0; c < SF_MAX_TNX_CAVES; c++) {
+                            const SfTnxCave* cv = &g_tnx_caves[c];
+                            if (!cv->used || cv->address == 0 || cv->alloc_bytes == 0)
+                                continue;
+                            const u64 cs = cv->address;
+                            const u64 ce = cs + cv->alloc_bytes;
+                            if (cand < ce && cs < cand + bytes) {
+                                cand = (ce + 63) & ~63ull;
+                                moved = true;
+                                break;
+                            }
+                        }
+                        if (!moved)
+                            break;
+                    }
+                    if (cand + bytes <= rend && tnxReachable(hook, cand) &&
+                        tnxReachable(cand, hook + 4)) {
+                        *outAddr = cand;
+                        return true;
+                    }
+                }
+            }
+        }
+        if (rend <= addr || rend >= 0x0001000000000000ull)
+            break;
+        addr = rend;
+    }
+    return false;
+}
+
+/* ---- action parsing / application ---- */
+
+typedef struct {
+    u32 index;
+    u32 kind; /* 0 branch, 1 original, 2 return */
+    u64 target;
+} TnxReloc;
+
+typedef struct {
+    u32 word;
+    u32 value;
+} TnxWordVal;
+
+static bool tnxParseRelocs(TnxSlice s, TnxReloc* out, int max, int* count) {
+    *count = 0;
+    if (s.n <= 0)
+        return true;
+    TnxSlice parts[64];
+    const int np = tnxSplit(s, ',', parts, 64);
+    if (np > max)
+        return false;
+    for (int i = 0; i < np; i++) {
+        TnxSlice f[4];
+        if (tnxSplit(parts[i], ':', f, 4) != 3)
+            return false;
+        u64 idx = 0, kind = 0, target = 0;
+        if (!tnxHexU64(f[0], &idx) || !tnxHexU64(f[1], &kind) || !tnxHexU64(f[2], &target))
+            return false;
+        if (kind > 2)
+            return false;
+        out[i].index = (u32)idx;
+        out[i].kind = (u32)kind;
+        out[i].target = target;
+    }
+    *count = np;
+    return true;
+}
+
+static bool tnxParseWordVals(TnxSlice s, const SfTnxCheat* tc, u32 nwords, TnxWordVal* out,
+                             int max, int* count) {
+    *count = 0;
+    if (s.n <= 0)
+        return true;
+    TnxSlice parts[32];
+    const int np = tnxSplit(s, ',', parts, 32);
+    if (np > max)
+        return false;
+    for (int i = 0; i < np; i++) {
+        TnxSlice f[3];
+        if (tnxSplit(parts[i], ':', f, 3) != 2)
+            return false;
+        u64 word = 0, val = 0;
+        if (!tnxHexU64(f[0], &word) || !tnxHexU64(f[1], &val))
+            return false;
+        if (val >= tc->val_count)
+            return false;
+        const u32 vsize = tnxWordSize(g_tnx_vals[tc->val_start + val].type);
+        if (word * 4ull + vsize > nwords * 4ull)
+            return false;
+        out[i].word = (u32)word;
+        out[i].value = (u32)val;
+    }
+    *count = np;
+    return true;
+}
+
+static u8 tnxPatchOn(SfTnxCheat* tc, SfTnxAct* act) {
+    (void)tc;
+    const char* key = g_text + act->key_off;
+    TnxSlice s = {key, act->key_len};
+    TnxSlice f[4];
+    g_tnx_diag.stage = 2;
+    if (tnxSplit(s, ';', f, 4) != 3)
+        return TnxErr_Bad;
+    TnxSite site;
+    g_tnx_diag.stage = 3;
+    if (!tnxParseSite(f[0], &site))
+        return TnxErr_Bad;
+    u32 offLen = 0, onLen = 0;
+    g_tnx_diag.stage = 4;
+    if (!tnxParseHexBytes(f[1], g_tnx_off, sizeof(g_tnx_off), &offLen) ||
+        !tnxParseHexBytes(f[2], g_tnx_on, sizeof(g_tnx_on), &onLen) || offLen == 0 ||
+        offLen != onLen)
+        return TnxErr_Bad;
+    u64 addr = 0;
+    const u8 err = tnxFindSite(&site, g_tnx_off, offLen, g_tnx_on, onLen, &addr);
+    if (err != TnxErr_None)
+        return err;
+    g_tnx_diag.stage = 8;
+    g_tnx_diag.write_addr = addr;
+    g_tnx_diag.write_size = onLen;
+    if (!tnxCodeWrite(addr, g_tnx_on, onLen)) {
+        g_tnx_diag.write_res = g_tnx_diag.last_io_res;
+        return TnxErr_Write;
+    }
+    act->site_addr = addr;
+    act->state = 1;
+    return TnxErr_None;
+}
+
+static u8 tnxPatchOff(SfTnxAct* act) {
+    if (act->state != 1 || act->site_addr == 0)
+        return TnxErr_None;
+    const char* key = g_text + act->key_off;
+    TnxSlice s = {key, act->key_len};
+    TnxSlice f[4];
+    if (tnxSplit(s, ';', f, 4) != 3)
+        return TnxErr_Bad;
+    TnxSite site;
+    if (!tnxParseSite(f[0], &site))
+        return TnxErr_Bad;
+    u32 offLen = 0;
+    if (!tnxParseHexBytes(f[1], g_tnx_off, sizeof(g_tnx_off), &offLen) || offLen == 0)
+        return TnxErr_Bad;
+    if (!tnxCodeWrite(act->site_addr, g_tnx_off, offLen))
+        return TnxErr_Write;
+    act->state = 0;
+    return TnxErr_None;
+}
+
+static u8 tnxCaveOn(SfEntry* en, SfTnxCheat* tc, SfTnxAct* act) {
+    const char* key = g_text + act->key_off;
+    TnxSlice s = {key, act->key_len};
+    TnxSlice f[6];
+    g_tnx_diag.stage = 9;
+    if (tnxSplit(s, ';', f, 6) != 5)
+        return TnxErr_Bad;
+    TnxSite site;
+    if (!tnxParseSite(f[0], &site))
+        return TnxErr_Bad;
+    u64 expected = 0;
+    if (!tnxHexU64(f[1], &expected))
+        return TnxErr_Bad;
+    u32 wbytes = 0;
+    if (!tnxParseHexBytes(f[2], (u8*)g_tnx_words, sizeof(g_tnx_words), &wbytes) ||
+        wbytes == 0 || (wbytes & 3))
+        return TnxErr_Bad;
+    const u32 nwords = wbytes / 4;
+    TnxReloc relocs[32];
+    int nrel = 0;
+    if (!tnxParseRelocs(f[3], relocs, 32, &nrel))
+        return TnxErr_Bad;
+    for (int i = 0; i < nrel; i++) {
+        const u32 need = relocs[i].kind == 1 ? 3 : 1;
+        if ((u64)relocs[i].index + need > nwords)
+            return TnxErr_Bad;
+    }
+    TnxWordVal wvals[16];
+    int nwv = 0;
+    if (!tnxParseWordVals(f[4], tc, nwords, wvals, 16, &nwv))
+        return TnxErr_Bad;
+
+    if (act->slot == 0xFFFF) {
+        int slot = -1;
+        for (int i = 0; i < SF_MAX_TNX_CAVES; i++)
+            if (!g_tnx_caves[i].used) {
+                slot = i;
+                break;
+            }
+        if (slot < 0)
+            return TnxErr_NoSpace;
+        memset(&g_tnx_caves[slot], 0, sizeof(g_tnx_caves[slot]));
+        g_tnx_caves[slot].used = 1;
+        act->slot = (u16)slot;
+    }
+    SfTnxCave* cave = &g_tnx_caves[act->slot];
+    if (cave->on) {
+        /* make a retry idempotent */
+        if (!tnxCodeWrite(cave->hook, &cave->original, 4))
+            return TnxErr_Write;
+        cave->on = 0;
+    }
+    if (act->state == 1)
+        act->state = 0;
+    const u8 expectBytes[4] = {(u8)expected, (u8)(expected >> 8), (u8)(expected >> 16),
+                               (u8)(expected >> 24)};
+    u64 hook = 0;
+    const u8 err = tnxFindSite(&site, expectBytes, 4, NULL, 0, &hook);
+    if (err != TnxErr_None)
+        return err;
+    if ((hook & 3) != 0)
+        return TnxErr_Site;
+    u32 original = 0;
+    if (!tnxCodeRead(hook, &original, 4))
+        return TnxErr_Read;
+    if (original != (u32)expected)
+        return TnxErr_Mismatch;
+    if (tnxIsInExclusive(hook))
+        return TnxErr_Move;
+    /* hash of the template words + relocs to decide cave reuse */
+    u32 hash = 2166136261u;
+    for (u32 i = 0; i < nwords * 4; i++)
+        hash = (hash ^ ((const u8*)g_tnx_words)[i]) * 16777619u;
+    for (int i = 0; i < nrel; i++) {
+        const u32 vals[3] = {relocs[i].index, relocs[i].kind, (u32)relocs[i].target};
+        for (int k = 0; k < 3; k++)
+            hash = (hash ^ ((const u8*)&vals[k])[0]) * 16777619u;
+    }
+    /* fill word values with the current cheat values before the code runs */
+    for (int i = 0; i < nwv; i++) {
+        const SfTnxValue* v = &g_tnx_vals[tc->val_start + wvals[i].value];
+        const u32 vsize = tnxWordSize(v->type);
+        const u64 bits = tnxWordBits(v->type, v->bits);
+        memcpy((u8*)g_tnx_words + wvals[i].word * 4, &bits, vsize);
+    }
+    const bool reuse = (cave->address != 0 && cave->hook == hook && cave->hash == hash &&
+                        cave->nwords == nwords);
+    if (!reuse) {
+        u64 space = 0;
+        if (!tnxFindCaveSpace(hook, nwords * 4, &space))
+            return TnxErr_NoSpace;
+        cave->address = space;
+        cave->alloc_bytes = ((u64)nwords * 4 + 15) & ~15ull;
+        if (cave->alloc_bytes == 0)
+            cave->alloc_bytes = 16;
+        cave->hook = hook;
+        cave->hash = hash;
+        cave->nwords = (u16)nwords;
+    } else {
+        const u64 now = tnxNowMs();
+        if (now < cave->off_at_ms + 100)
+            svcSleepThread((cave->off_at_ms + 100 - now) * 1000000ull);
+    }
+    cave->original = original;
+    const u64 at = cave->address;
+    for (int i = 0; i < nrel; i++) {
+        const TnxReloc* r = &relocs[i];
+        const u32 idx = r->index;
+        const u64 slot = at + (u64)idx * 4;
+        if (r->kind == 1) {
+            u32 moved[3];
+            if (!tnxMove(moved, cave->original, hook, slot, slot + 12))
+                return TnxErr_Move;
+            memcpy(&g_tnx_words[idx], moved, sizeof(moved));
+        } else {
+            const bool is_return = r->kind == 2;
+            const u64 dest = is_return ? hook + 4 : (u64)((s64)g_main_base + (s64)r->target);
+            const bool is_call = !is_return && (g_tnx_words[idx] >> 31) != 0;
+            if (!tnxMakeJump(&g_tnx_words[idx], slot, dest, is_call))
+                return TnxErr_Move;
+        }
+    }
+    u32 jump = 0;
+    g_tnx_diag.stage = 9;
+    if (!tnxMakeJump(&jump, hook, at, false))
+        return TnxErr_Move;
+    if (!tnxCodeWrite(at, g_tnx_words, nwords * 4))
+        return TnxErr_Write;
+    if (!tnxCodeWrite(hook, &jump, 4))
+        return TnxErr_Write;
+    cave->on = 1;
+    act->site_addr = hook;
+    act->state = 1;
+    en->last_addr = hook;
+    return TnxErr_None;
+}
+
+static u8 tnxCaveOff(SfTnxAct* act) {
+    if (act->state != 1 || act->slot == 0xFFFF)
+        return TnxErr_None;
+    SfTnxCave* cave = &g_tnx_caves[act->slot];
+    if (!cave->on) {
+        act->state = 0;
+        return TnxErr_None;
+    }
+    if (!tnxCodeWrite(cave->hook, &cave->original, 4))
+        return TnxErr_Write;
+    cave->on = 0;
+    cave->off_at_ms = tnxNowMs();
+    act->state = 0;
+    return TnxErr_None;
+}
+
+static bool tnxReadPtr(u64 addr, u64* out) {
+    MemoryInfo mi;
+    if ((addr & 7) != 0 || addr < 0x10000ull)
+        return false;
+    if (!rangeFits(addr, 8, &mi))
+        return false;
+    if (mi.type == MemType_Unmapped || (mi.perm & Perm_R) == 0 ||
+        ((mi.perm & Perm_X) && !(mi.perm & Perm_W)))
+        return false;
+    const volatile u64* p = (const volatile u64*)(uintptr_t)addr;
+    *out = *p;
+    return true;
+}
+
+static u64 tnxResolveChain(u64 base, const s32* offs, u32 depth) {
+    u64 address = base;
+    for (u32 i = 0; i < depth && i < 8; i++) {
+        u64 v = 0;
+        if (!tnxReadPtr(address, &v))
+            return 0;
+        if (v == 0)
+            return 0;
+        address = v + (u64)(s64)offs[i];
+    }
+    return address;
+}
+
+static bool tnxWriteData(u64 addr, u64 value, u32 size) {
+    if (size != 1 && size != 2 && size != 4 && size != 8)
+        return false;
+    MemoryInfo mi;
+    if (!rangeFits(addr, size, &mi) || mi.type == MemType_Unmapped || (mi.perm & Perm_W) == 0)
+        return false;
+    volatile u8* p = (volatile u8*)(uintptr_t)addr;
+    for (u32 i = 0; i < size; i++)
+        p[i] = (u8)((value >> (i * 8)) & 0xFF);
+    return true;
+}
+
+static bool tnxParseChain(TnxSlice s, const SfTnxCheat* tc, SfTnxFreeze* rec) {
+    TnxSlice f[5];
+    if (tnxSplit(s, ';', f, 5) != 4)
+        return false;
+    memset(rec, 0, sizeof(*rec));
+    u64 off = 0;
+    if (!tnxHexU64(f[0], &off))
+        return false;
+    rec->base = (u64)((s64)g_main_base + (s64)off);
+    if (f[1].n > 0) {
+        TnxSlice offs[9];
+        const int no = tnxSplit(f[1], ',', offs, 9);
+        if (no > 8)
+            return false;
+        for (int i = 0; i < no; i++) {
+            u64 o = 0;
+            if (!tnxHexU64(offs[i], &o))
+                return false;
+            rec->offs[rec->depth++] = (s32)o;
+        }
+    }
+    const int type = tnxTypeFromName(f[2]);
+    if (type < 0)
+        return false;
+    rec->type = (u8)type;
+    if (f[3].n > 0 && f[3].p[0] == '@') {
+        TnxSlice idxSlice = {f[3].p + 1, f[3].n - 1};
+        u64 idx = 0;
+        if (!tnxHexU64(idxSlice, &idx) || idx >= tc->val_count)
+            return false;
+        const SfTnxValue* v = &g_tnx_vals[tc->val_start + idx];
+        if (v->type != rec->type)
+            return false;
+        rec->val_ref = 1;
+        rec->val_idx = (u8)idx;
+        rec->value = v->bits;
+        return true;
+    }
+    u64 bits = 0;
+    if (!tnxParseNumberBits((u8)type, f[3], &bits))
+        return false;
+    rec->value = bits;
+    return true;
+}
+
+static u8 tnxFreezeOn(SfEntry* en, SfTnxCheat* tc, SfTnxAct* act) {
+    const char* key = g_text + act->key_off;
+    TnxSlice s = {key, act->key_len};
+    SfTnxFreeze parsed;
+    g_tnx_diag.stage = 10;
+    if (!tnxParseChain(s, tc, &parsed))
+        return TnxErr_Bad;
+    if (act->slot == 0xFFFF) {
+        int slot = -1;
+        for (int i = 0; i < SF_MAX_TNX_FREEZE; i++)
+            if (!g_tnx_freeze[i].used) {
+                slot = i;
+                break;
+            }
+        if (slot < 0)
+            return TnxErr_NoSpace;
+        act->slot = (u16)slot;
+    }
+    SfTnxFreeze* rec = &g_tnx_freeze[act->slot];
+    *rec = parsed;
+    rec->used = 1;
+    act->state = 1;
+    const u64 target = tnxResolveChain(rec->base, rec->offs, rec->depth);
+    g_tnx_diag.write_addr = target;
+    g_tnx_diag.write_size = tnxTypeSize(rec->type);
+    if (!target)
+        return TnxErr_Pointer;
+    if (!tnxWriteData(target, rec->value, tnxTypeSize(rec->type)))
+        return TnxErr_Write;
+    en->last_addr = target;
+    en->last_val = rec->value;
+    return TnxErr_None;
+}
+
+static u8 tnxOnceOn(SfEntry* en, SfTnxCheat* tc, SfTnxAct* act) {
+    const char* key = g_text + act->key_off;
+    TnxSlice s = {key, act->key_len};
+    SfTnxFreeze rec;
+    g_tnx_diag.stage = 11;
+    if (!tnxParseChain(s, tc, &rec))
+        return TnxErr_Bad;
+    const u64 target = tnxResolveChain(rec.base, rec.offs, rec.depth);
+    if (!target)
+        return TnxErr_Pointer;
+    if (!tnxWriteData(target, rec.value, tnxTypeSize(rec.type)))
+        return TnxErr_Write;
+    act->site_addr = target;
+    en->last_addr = target;
+    en->last_val = rec.value;
+    return TnxErr_None;
+}
+
+static u8 tnxActOn(SfEntry* en, SfTnxCheat* tc, SfTnxAct* act) {
+    u8 err = TnxErr_Bad;
+    switch (act->kind) {
+    case TnxAct_Patch: err = tnxPatchOn(tc, act); break;
+    case TnxAct_Cave: err = tnxCaveOn(en, tc, act); break;
+    case TnxAct_Freeze: err = tnxFreezeOn(en, tc, act); break;
+    case TnxAct_Once: err = tnxOnceOn(en, tc, act); break;
+    default: break;
+    }
+    act->err = err;
+    return err;
+}
+
+static u8 tnxActOff(SfEntry* en, SfTnxCheat* tc, SfTnxAct* act) {
+    u8 err = TnxErr_None;
+    if (act->kind == TnxAct_Patch)
+        err = tnxPatchOff(act);
+    else if (act->kind == TnxAct_Cave)
+        err = tnxCaveOff(act);
+    else if (act->kind == TnxAct_Freeze) {
+        if (act->state == 1 && act->slot != 0xFFFF) {
+            if (act->slot < SF_MAX_TNX_FREEZE)
+                g_tnx_freeze[act->slot].used = 0;
+            act->state = 0;
+        }
+    }
+    (void)en;
+    (void)tc;
+    return err;
+}
+
+static u8 tnxEntryOn(SfEntry* e) {
+    const u32 entryIdx = (u32)(e - g_entries);
+    memset(&g_tnx_diag, 0, sizeof(g_tnx_diag));
+    g_tnx_diag.valid = 1;
+    g_tnx_diag.entry_idx = entryIdx;
+    g_tnx_diag.tnx_idx = e->tnx_idx;
+    g_tnx_diag.stage = 1;
+    if (e->tnx_idx >= (u16)g_tnx_n) {
+        g_tnx_diag.err = TnxErr_Bad;
+        return TnxErr_Bad;
+    }
+    SfTnxCheat* tc = &g_tnx_cheats[e->tnx_idx];
+    g_tnx_diag.act_count = tc->act_count;
+    for (u16 i = 0; i < tc->act_count; i++) {
+        SfTnxAct* act = &g_tnx_acts[tc->act_start + i];
+        g_tnx_diag.act_idx = i;
+        g_tnx_diag.kind = act->kind;
+        g_tnx_diag.key_off = act->key_off;
+        g_tnx_diag.key_len = act->key_len;
+        g_tnx_diag.stage = 2;
+        g_tnx_diag.err = 0;
+        const u8 err = tnxActOn(e, tc, act);
+        if (err == TnxErr_None)
+            continue;
+        g_tnx_diag.err = err;
+        /* half of a cheat could crash the game: roll back what was applied */
+        for (u16 j = 0; j <= i; j++) {
+            SfTnxAct* prev = &g_tnx_acts[tc->act_start + j];
+            if (j < i || prev->kind == TnxAct_Cave)
+                tnxActOff(e, tc, prev);
+        }
+        e->tnx_err = err;
+        e->last_ok = 0;
+        e->fail++;
+        return err;
+    }
+    g_tnx_diag.stage = 99;
+    e->tnx_applied = 1;
+    e->tnx_err = 0;
+    e->last_ok = 1;
+    e->ok++;
+    return TnxErr_None;
+}
+
+static u8 tnxEntryOff(SfEntry* e) {
+    const u32 entryIdx = (u32)(e - g_entries);
+    memset(&g_tnx_diag, 0, sizeof(g_tnx_diag));
+    g_tnx_diag.valid = 1;
+    g_tnx_diag.entry_idx = entryIdx;
+    g_tnx_diag.tnx_idx = e->tnx_idx;
+    g_tnx_diag.stage = 12;
+    if (e->tnx_idx >= (u16)g_tnx_n) {
+        g_tnx_diag.err = TnxErr_Bad;
+        return TnxErr_Bad;
+    }
+    SfTnxCheat* tc = &g_tnx_cheats[e->tnx_idx];
+    g_tnx_diag.act_count = tc->act_count;
+    u8 err = TnxErr_None;
+    for (u16 i = tc->act_count; i-- > 0;) {
+        SfTnxAct* act = &g_tnx_acts[tc->act_start + i];
+        g_tnx_diag.act_idx = i;
+        g_tnx_diag.kind = act->kind;
+        g_tnx_diag.key_off = act->key_off;
+        g_tnx_diag.key_len = act->key_len;
+        const u8 er = tnxActOff(e, tc, act);
+        if (er != TnxErr_None) {
+            err = er;
+            g_tnx_diag.err = er;
+        }
+    }
+    if (err == TnxErr_None) {
+        g_tnx_diag.stage = 100;
+        e->tnx_applied = 0;
+        e->tnx_err = 0;
+    } else {
+        e->tnx_err = err;
+        e->fail++;
+    }
+    return err;
+}
+
+static void tnxTickFreezes(SfEntry* e) {
+    if (e->tnx_idx >= (u16)g_tnx_n)
+        return;
+    SfTnxCheat* tc = &g_tnx_cheats[e->tnx_idx];
+    for (u16 i = 0; i < tc->act_count; i++) {
+        SfTnxAct* act = &g_tnx_acts[tc->act_start + i];
+        if (act->kind != TnxAct_Freeze || act->state != 1 || act->slot >= SF_MAX_TNX_FREEZE)
+            continue;
+        SfTnxFreeze* rec = &g_tnx_freeze[act->slot];
+        if (!rec->used)
+            continue;
+        if (rec->val_ref && rec->val_idx < tc->val_count)
+            rec->value = g_tnx_vals[tc->val_start + rec->val_idx].bits;
+        const u64 target = tnxResolveChain(rec->base, rec->offs, rec->depth);
+        if (!target)
+            continue;
+        if (tnxWriteData(target, rec->value, tnxTypeSize(rec->type))) {
+            e->last_addr = target;
+            e->last_val = rec->value;
+        }
+    }
+}
+
+/* Apply a changed value to every live cave word / freeze / once of the cheat. */
+static u8 tnxSetValue(u32 entryIdx, u32 valIdx, u64 bits) {
+    g_tnx_diag.valid = 1;
+    g_tnx_diag.entry_idx = entryIdx;
+    g_tnx_diag.stage = 13;
+    g_tnx_diag.val_idx = valIdx;
+    g_tnx_diag.val_bits = bits;
+    g_tnx_diag.err = 0;
+    if (entryIdx >= (u32)g_entry_n) {
+        g_tnx_diag.err = TnxErr_Bad;
+        return TnxErr_Bad;
+    }
+    SfEntry* e = &g_entries[entryIdx];
+    g_tnx_diag.tnx_idx = e->tnx_idx;
+    if (e->kind != 2 || e->tnx_idx >= (u16)g_tnx_n) {
+        g_tnx_diag.err = TnxErr_Bad;
+        return TnxErr_Bad;
+    }
+    SfTnxCheat* tc = &g_tnx_cheats[e->tnx_idx];
+    g_tnx_diag.act_count = tc->act_count;
+    if (valIdx >= tc->val_count) {
+        g_tnx_diag.err = TnxErr_Bad;
+        return TnxErr_Bad;
+    }
+    SfTnxValue* v = &g_tnx_vals[tc->val_start + valIdx];
+    const u32 tsize = tnxTypeSize(v->type);
+    if (tsize < 8 && tsize > 0)
+        bits &= (1ull << (tsize * 8)) - 1;
+    g_tnx_diag.val_bits = bits;
+    v->bits = bits;
+    if (!e->tnx_applied)
+        return TnxErr_None;
+    u8 err = TnxErr_None;
+    for (u16 i = 0; i < tc->act_count; i++) {
+        SfTnxAct* act = &g_tnx_acts[tc->act_start + i];
+        if (act->kind == TnxAct_Cave && act->state == 1 && act->slot != 0xFFFF) {
+            const SfTnxCave* cave = &g_tnx_caves[act->slot];
+            const char* key = g_text + act->key_off;
+            TnxSlice s = {key, act->key_len};
+            TnxSlice f[6];
+            if (tnxSplit(s, ';', f, 6) != 5)
+                continue;
+            /* only need word count + wordvals */
+            const u32 nwords = (f[2].n > 0 && (f[2].n & 1) == 0) ? (u32)(f[2].n / 8) : 0;
+            if (nwords == 0)
+                continue;
+            TnxWordVal wv[16];
+            int nwv = 0;
+            if (!tnxParseWordVals(f[4], tc, nwords, wv, 16, &nwv))
+                continue;
+            for (int k = 0; k < nwv; k++) {
+                if (wv[k].value != valIdx)
+                    continue;
+                const u32 vsize = tnxWordSize(v->type);
+                const u64 wbits = tnxWordBits(v->type, bits);
+                if (!tnxCodeWrite(cave->address + (u64)wv[k].word * 4, &wbits, vsize))
+                    err = TnxErr_Write;
+            }
+        } else if (act->kind == TnxAct_Freeze && act->state == 1 && act->slot < SF_MAX_TNX_FREEZE) {
+            SfTnxFreeze* rec = &g_tnx_freeze[act->slot];
+            if (rec->used && rec->val_ref && rec->val_idx == (u8)valIdx && rec->type == v->type) {
+                rec->value = bits;
+                const u64 target = tnxResolveChain(rec->base, rec->offs, rec->depth);
+                if (target)
+                    tnxWriteData(target, bits, tnxTypeSize(rec->type));
+            }
+        } else if (act->kind == TnxAct_Once) {
+            const char* key = g_text + act->key_off;
+            TnxSlice s = {key, act->key_len};
+            SfTnxFreeze rec;
+            if (tnxParseChain(s, tc, &rec) && rec.val_ref && rec.val_idx == (u8)valIdx) {
+                rec.value = bits;
+                const u64 target = tnxResolveChain(rec.base, rec.offs, rec.depth);
+                if (target && !tnxWriteData(target, bits, tnxTypeSize(rec.type)))
+                    err = TnxErr_Write;
+            }
+        }
+    }
+    e->tnx_err = err;
+    if (err != TnxErr_None)
+        g_tnx_diag.err = err;
+    return err;
+}
+
+static void tnxDisableAll(void) {
+    for (int i = 0; i < g_entry_n; i++) {
+        SfEntry* e = &g_entries[i];
+        if (e->kind != 2 || !e->tnx_applied)
+            continue;
+        tnxEntryOff(e);
+    }
+    memset(g_tnx_freeze, 0, sizeof(g_tnx_freeze));
+    memset(g_tnx_caves, 0, sizeof(g_tnx_caves));
+    g_tnx_rpc_tick = false;
+}
+
 static void tickOnce(void) {
     if (!g_committed)
         return;
     for (int i = 0; i < g_entry_n; i++) {
         SfEntry* e = &g_entries[i];
+        if (e->kind == 2) {
+            if (e->enabled && !e->tnx_applied) {
+                if (g_tnx_rpc_tick)
+                    tnxEntryOn(e);
+            } else if (!e->enabled && e->tnx_applied) {
+                if (g_tnx_rpc_tick)
+                    tnxEntryOff(e);
+            }
+            if (e->enabled && e->tnx_applied)
+                tnxTickFreezes(e);
+            continue;
+        }
         if (!e->enabled || !e->supported || e->code_done)
             continue;
         if (e->kind == 1) {
@@ -2451,6 +4106,8 @@ static void runOp(void) {
         }
         break;
     case SfOp_LoadBegin:
+        if (g_entry_n > 0)
+            tnxDisableAll();
         __builtin_memset(g_text, 0, sizeof(g_text));
         g_text_len = 0;
         g_committed = false;
@@ -2577,10 +4234,104 @@ static void runOp(void) {
         break;
     }
     case SfOp_Tick:
+        g_tnx_rpc_tick = true;
         tickOnce();
+        g_tnx_rpc_tick = false;
         tickWatches();
         g_Link.rets[0] = 1;
         break;
+    case SfOp_TnxInfo: {
+        const u64 idx = a0;
+        if (idx >= (u64)g_entry_n) {
+            err = 0xE0000003u;
+            break;
+        }
+        const SfEntry* e = &g_entries[idx];
+        g_Link.rets[0] = e->kind == 2 ? 1 : 0;
+        if (e->kind == 2 && e->tnx_idx < (u16)g_tnx_n) {
+            const SfTnxCheat* tc = &g_tnx_cheats[e->tnx_idx];
+            g_Link.rets[1] = (u64)tc->val_count;
+            g_Link.rets[2] = (u64)tc->act_count;
+        }
+        g_Link.rets[3] = e->tnx_applied;
+        g_Link.rets[4] = e->tnx_err;
+        g_Link.rets[5] = e->last_addr;
+        g_Link.rets[6] = e->ok;
+        g_Link.rets[7] = e->fail;
+        break;
+    }
+    case SfOp_TnxValGet: {
+        const u64 idx = a0;
+        if (idx >= (u64)g_entry_n) {
+            err = 0xE0000003u;
+            break;
+        }
+        const SfEntry* e = &g_entries[idx];
+        if (e->kind != 2 || e->tnx_idx >= (u16)g_tnx_n) {
+            err = 0xE0000004u;
+            break;
+        }
+        const SfTnxCheat* tc = &g_tnx_cheats[e->tnx_idx];
+        if (a1 >= tc->val_count) {
+            err = 0xE0000005u;
+            break;
+        }
+        const SfTnxValue* v = &g_tnx_vals[tc->val_start + a1];
+        g_Link.rets[0] = v->type;
+        g_Link.rets[1] = v->bits;
+        g_Link.rets[2] = tc->val_count;
+        break;
+    }
+    case SfOp_TnxValSet: {
+        const u32 err2 = tnxSetValue((u32)a0, (u32)a1, a2);
+        if (err2 != TnxErr_None)
+            err = 0xE0000040u + err2;
+        g_Link.rets[0] = err2 == TnxErr_None ? 1 : 0;
+        g_Link.rets[1] = err2;
+        break;
+    }
+    case SfOp_TnxDiag: {
+        const SfTnxDiag* d = &g_tnx_diag;
+        const char* kind = d->kind == 0 ? "patch"
+                           : d->kind == 1 ? "cave"
+                           : d->kind == 2 ? "freeze"
+                           : d->kind == 3 ? "once"
+                                         : "?";
+        const char* k = (d->key_len && d->key_off < SF_TEXT_MAX) ? g_text + d->key_off : "";
+        g_Link.rets[0] = d->valid;
+        g_Link.rets[1] = d->err;
+        g_Link.rets[2] = d->stage;
+        g_Link.rets[3] = d->kind;
+        g_Link.rets[4] = d->main_start;
+        g_Link.rets[5] = d->main_end;
+        g_Link.rets[6] = d->scan_pos;
+        g_Link.rets[7] = ((u64)d->last_io_res << 32) | (u64)d->act_idx;
+        char buf[SF_DATA_MAX];
+        snprintf(buf, sizeof(buf),
+                 "entry=%llu tnx=%llu act=%u/%u kind=%s err=%u stage=%u patlen=%u "
+                 "flags=0x%x site_off=%lld delta=%lld main=%016llx..%016llx "
+                 "known=%016llx probe=%llu cand=%016llx found=%016llx "
+                 "scan=%016llx+%llx..%016llx io=%u/%u res=0x%x@%016llx+%x "
+                 "write=%016llx+%x(res=0x%x) val=%u bits=%016llx key=%.320s",
+                 (unsigned long long)d->entry_idx, (unsigned long long)d->tnx_idx,
+                 d->act_idx, d->act_count, kind, d->err, d->stage, d->pat_len, d->flags,
+                 (long long)d->site_offset, (long long)d->delta,
+                 (unsigned long long)d->main_start, (unsigned long long)d->main_end,
+                 (unsigned long long)d->known_addr, (unsigned long long)d->known_probe,
+                 (unsigned long long)d->candidate, (unsigned long long)d->found_addr,
+                 (unsigned long long)d->scan_pos, (unsigned long long)d->scan_want,
+                 (unsigned long long)d->scan_end, d->last_io_op, d->last_io_mode,
+                 d->last_io_res, (unsigned long long)d->last_io_addr, d->last_io_size,
+                 (unsigned long long)d->write_addr, d->write_size, d->write_res,
+                 d->val_idx, (unsigned long long)d->val_bits, k);
+        int n = 0;
+        while (buf[n] && n < (int)SF_DATA_MAX - 1) {
+            g_Link.data[n] = (u8)buf[n];
+            n++;
+        }
+        g_Link.data[n] = 0;
+        break;
+    }
     /* ---- v8 Cheat Engine ops ---- */
     case SfOp_ScanFirst:
         g_Link.rets[0] = doScanFirst((u32)a0, a1);

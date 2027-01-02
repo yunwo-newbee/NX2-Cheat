@@ -1,21 +1,21 @@
-# SFCE 金手指文件规范（SFCE1・v1.2 rename 与删除）
+# NX2-Cheat SFCE 金手指文件规范（SFCE1）
 
-适用：SeedFusion 游戏内 Cheat Engine 保存的实时配置，以及 SeedFusion「模组 → 金手指」读取的 `.sfce` 文件。
+适用：NX2-Cheat 游戏内 Cheat Engine 保存的实时配置，以及 NX2-Cheat overlay 读取的 `.sfce` 文件。
 
 ## 1. 文件位置与命名
 
 
 
 ```
-SD:/switch/seedswap/cheats/<标题ID>/ce-slot1.sfce
-SD:/switch/seedswap/cheats/<标题ID>/ce-slot2.sfce
-SD:/switch/seedswap/cheats/<标题ID>/ce-slot3.sfce
-SD:/switch/seedswap/cheats/<标题ID>/ce-slot4.sfce
+SD:/switch/sfcheat/cheats/<标题ID>/ce-slot1.sfce
+SD:/switch/sfcheat/cheats/<标题ID>/ce-slot2.sfce
+SD:/switch/sfcheat/cheats/<标题ID>/ce-slot3.sfce
+SD:/switch/sfcheat/cheats/<标题ID>/ce-slot4.sfce
 ```
 
 
 
-* `<标题ID>` 为 16 位小写十六进制**内容游戏** Title ID（例如艾略特为 `0400b6302227e000`）。宿主（Switch 2 Edition 外壳，例如 `0400486024dec000`）只是运行容器：overlay 会从 `SD:/switch/seedswap/state.ini` 读取 `active.<宿主ID>=<内容ID>`，把 `.sfce` 固定保存/加载到内容游戏自己的目录，避免宿主换内容游戏后串读金手指。
+* `<标题ID>` 为 16 位小写十六进制**内容游戏** Title ID（例如艾略特为 `0400b6302227e000`）。宿主（Switch 2 Edition 外壳，例如 `0400486024dec000`）只是运行容器：overlay 会从 `SD:/switch/sfcheat/state/active.ini`（兼容旧 `SD:/switch/seedswap/state.ini`）读取 `active.<宿主ID>=<内容ID>`，把 `.sfce` 固定保存/加载到内容游戏自己的目录，避免宿主换内容游戏后串读金手指。
 * 旧版本曾把文件写在宿主 ID 目录（`cheats/0400486024dec000/`）；升级后请把属于当前内容游戏的 `ce-slot*.sfce` 手动移动到对应的内容 ID 目录，旧宿主目录不会再被自动加载。
 * 游戏启动时由 Cheat Engine 自动加载 `ce-slot1..4.sfce` 中所有开启（`on=1`）的条目。
 
@@ -41,7 +41,7 @@ W|...
 
 * `#` 开头为注释行。
 
-* `[名称]` 开启一个命名分组；一个分组就是 SeedFusion「金手指内容」里的一条可开关条目。
+* `[名称]` 开启一个命名分组；一个分组就是 NX2-Cheat 金手指列表里的一条可开关条目。
 
 * 每个 `[名称]` 后跟一条或多条 `W|...` 记录；空分组不会生效。
 
@@ -61,9 +61,9 @@ W|...
 
 * 不同物品必须使用不同分组名，避免误覆盖。
 
-* 允许中文；禁止包含 `[`、`]`、`|`、回车、换行。分组名最多 47 字节 UTF-8，SeedFusion 列表同样按此显示。
+* 允许中文；禁止包含 `[`、`]`、`|`、回车、换行。分组名最多 47 字节 UTF-8，NX2-Cheat 金手指列表同样按此显示。
 
-* 游戏内 CE 的命名键盘只支持 `A-Z`、`0-9`、空格、`-`、`_`；中文名可在保存后到 SeedFusion「模组 → 金手指」按 `X` 重命名。
+* 游戏内 CE 的命名键盘只支持 `A-Z`、`0-9`、空格、`-`、`_`；中文名可在保存后到 NX2-Cheat「模组 → 金手指」按 `X` 重命名。
 
 * **未命名默认使用 `unnamed`**：rename 框留空时，新加入的 watch（`watch +lock`、`watch list`、`watch all`）自动打上 `[unnamed]` 标签；点 `add` 会直接以 `[unnamed]` 分组保存/更新到槽位文件，不再要求先输入名称。
 
@@ -116,7 +116,7 @@ W|...
 
 
 
-* 分组内任意一条 `W` 的 `on=0` 时，SeedFusion 显示该分组为 “关闭”，按 `A` 会同时改写该分组所有 `W` 行的 `on` 字段。
+* 分组内任意一条 `W` 的 `on=0` 时，NX2-Cheat 显示该分组为 “关闭”，按 `A` 会同时改写该分组所有 `W` 行的 `on` 字段。
 
 * CE 自动加载 / 手动 `load` 只加载 `on=1` 的记录。
 
@@ -167,7 +167,7 @@ W|...
 
 6. 搜索其它项目时，改新名字（如 `MP`）并确认当前 rename 已切换，再搜索 / watch / `add`：新行带 `[MP]`，只写 `[MP]` 分组；列表里原 `[GOLD]` 行仍在但不会被写入 `[MP]`，金币分组不会被覆盖。
 
-* SeedFusion 主程序「模组 → 金手指 → A 进入金手指内容」：按 `-` 可删除当前选中的金手指分组（需再按 `A` 确认），其它分组保留；若是该 `.sfce` 最后一条金手指，删除后会自动移除这个空 `.sfce` 文件。
+* NX2-Cheat 的「调整金手指数值」页面可修改数值、重命名或删除 CE 值型条目；若删除的是该 `.sfce` 最后一条，会自动移除空 `.sfce` 文件。
 
 ## 7. 示例
 
@@ -175,7 +175,7 @@ W|...
 
 ```
 SFCE1
-# SeedFusion Cheat Engine config: slot 1, title 0400b6302227e000
+# NX2-Cheat Cheat Engine config: slot 1, title 0400b6302227e000
 [金币9999]
 W|1|1|0|9999|1|7fd6440|64465f6440|2|68|e18|0|0|0|0|ptr #1+0x7fd6440 chain (2)|1
 W|1|1|0|9999|1|7fd6270|64465f6270|2|160|f18|0|0|0|0|ptr #1+0x7fd6270 chain (2)|0

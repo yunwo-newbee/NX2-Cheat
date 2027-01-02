@@ -29,7 +29,7 @@
 namespace {
 
 constexpr u64 kSfMagic = 0x3154414548434653ULL; // "SFCHEAT1"
-constexpr u32 kSfVersion = 2;
+constexpr u32 kSfVersion = 3;
 constexpr u32 kDataMax = 1024;
 
 typedef struct SfLink {
@@ -46,9 +46,15 @@ typedef struct SfLink {
     u64 args[8];
     u64 rets[8];
     u8 data[kDataMax];
+    u64 code_addr;
+    u64 code_buf;
+    u32 code_state;
+    u32 code_result;
+    u32 code_size;
+    u32 code_pad;
 } SfLink;
 
-static_assert(sizeof(SfLink) == 1200, "SfLink layout must match the game module");
+static_assert(sizeof(SfLink) == 1232, "SfLink layout must match the game module");
 
 enum SfOp {
     SfOp_None = 0,
@@ -85,6 +91,11 @@ enum SfOp {
     SfOp_WatchAddChain = 29,
     SfOp_WatchChain = 30,
     SfOp_PtrStatus = 31,
+    // v3 TalNX2 .tnx trainer support
+    SfOp_TnxInfo = 32,
+    SfOp_TnxValGet = 33,
+    SfOp_TnxValSet = 34,
+    SfOp_TnxDiag = 35,
 };
 
 constexpr const char* kCacheDir = "sdmc:/switch/sfcheat/cache";
@@ -214,20 +225,218 @@ static int sfHexVal(char c) {
     return -1;
 }
 
+// TalNX2 .tnx metadata parsed from the uploaded text (mirrors the core's
+// entry order). Only used for the value editor / notes in the overlay.
+struct TnxValueMeta {
+    std::string name;
+    std::string typeName;
+    std::string presets;
+    int type = 0; // TalNX2 type id 0..9
+    u64 defBits = 0;
+    double minv = 0, maxv = 0;
+};
+struct TnxMeta {
+    std::string name, group, note;
+    std::vector<TnxValueMeta> values;
+    bool valid = false;
+};
+
+static int sfTnxTypeId(const std::string& s) {
+    static const char* names[] = {"u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64", "f32", "f64"};
+    for (int i = 0; i < 10; i++)
+        if (s == names[i])
+            return i;
+    return -1;
+}
+// TalNX2 type id -> CE type id used by ceShort/ceInputText/parseCeRaw/keypad.
+static int sfTnxCeType(int t) {
+    switch (t) {
+    case 0: return 2;  // u8
+    case 1: return 1;  // u16
+    case 2: return 0;  // u32
+    case 3: return 5;  // u64
+    case 4: return 7;  // s8
+    case 5: return 8;  // s16
+    case 6: return 6;  // s32
+    case 7: return 9;  // s64
+    case 8: return 3;  // f32
+    case 9: return 4;  // f64
+    default: return 0;
+    }
+}
+static const char* sfTnxErrName(int code) {
+    switch (code) {
+    case 1: return "Bad";
+    case 2: return "Site";
+    case 3: return "Pattern";
+    case 4: return "Read";
+    case 5: return "Write";
+    case 6: return "NoSpace";
+    case 7: return "Move";
+    case 8: return "Mismatch";
+    case 9: return "Pointer";
+    case 10: return "Busy";
+    default: return "Unknown";
+    }
+}
+static const char* sfTnxErrText(int code) {
+    switch (code) {
+    case 1: return L("金手指格式错误");
+    case 2: return L("找不到代码站点或版本不符");
+    case 3: return L("特征码未唯一匹配");
+    case 4: return L("读取游戏代码失败");
+    case 5: return L("写入游戏代码失败");
+    case 6: return L("找不到空闲的代码洞空间");
+    case 7: return L("原指令无法迁移");
+    case 8: return L("当前代码不匹配");
+    case 9: return L("指针暂不可用");
+    case 10: return L("资源繁忙，请重试");
+    default: return L("未知错误");
+    }
+}
+static u64 sfTnxFromDouble(int type, double value) {
+    static const u8 sizes[10] = {1, 2, 4, 8, 1, 2, 4, 8, 4, 8};
+    u64 bits = 0;
+    if (type == 8) {
+        const float f = (float)value;
+        memcpy(&bits, &f, 4);
+    } else if (type == 9) {
+        memcpy(&bits, &value, 8);
+    } else {
+        bits = value < 0 ? (u64)(s64)value : (u64)value;
+        if (sizes[type] < 8)
+            bits &= (1ull << (sizes[type] * 8)) - 1;
+    }
+    return bits;
+}
+static bool sfParseD(const std::string& s, double& v) {
+    if (s.empty())
+        return false;
+    char* end = nullptr;
+    v = strtod(s.c_str(), &end);
+    return end != s.c_str() && *end == 0;
+}
+static bool sfTnxParseNum(int type, const std::string& s, u64& bits) {
+    if (s.empty())
+        return false;
+    if (type == 3 || type == 7) {
+        char* end = nullptr;
+        if (s[0] == '-')
+            bits = (u64)strtoll(s.c_str(), &end, 10);
+        else
+            bits = strtoull(s.c_str(), &end, 10);
+        return end != s.c_str() && *end == 0;
+    }
+    double d = 0;
+    if (!sfParseD(s, d))
+        return false;
+    bits = sfTnxFromDouble(type, d);
+    return true;
+}
+static std::vector<std::string> sfSplitStr(const std::string& s, char sep) {
+    std::vector<std::string> out(1);
+    for (char c : s) {
+        if (c == sep)
+            out.emplace_back();
+        else
+            out.back().push_back(c);
+    }
+    return out;
+}
+
 // Walks the uploaded cheat text with the same entry rules as the helper's
 // parseText() and records each entry's kind: 1 = SFCE W record (value-based,
-// editable from the overlay), 0 = native hex code words, -1 = empty group.
-static void sfClassifyText(const std::string& t, std::vector<s8>& out) {
+// editable from the overlay), 2 = TalNX2 .tnx cheat, 0 = native hex code
+// words, -1 = empty group. Also collects .tnx metadata for the value editor.
+static void sfClassifyText(const std::string& t, std::vector<s8>& out,
+                           std::vector<TnxMeta>* metaOut = nullptr) {
     out.clear();
+    if (metaOut)
+        metaOut->clear();
     const int kMaxEntries = 96;
     const size_t len = t.size();
     size_t i = 0;
     int cur = -1;
+    bool tnxMode = false;
+    TnxMeta* curMeta = nullptr;
+    auto pushMeta = [&]() {
+        if (metaOut)
+            metaOut->push_back(TnxMeta{});
+    };
     while (i < len && (int)out.size() < kMaxEntries) {
         while (i < len && (t[i] == ' ' || t[i] == '\t' || t[i] == '\r' || t[i] == '\n'))
             i++;
         if (i >= len)
             break;
+        if (t[i] == ';' && i + 9 <= len && t.compare(i, 9, ";!tnx-end") == 0) {
+            tnxMode = false;
+            cur = -1;
+            curMeta = nullptr;
+            while (i < len && t[i] != '\n')
+                i++;
+            continue;
+        }
+        if (t[i] == ';' && i + 5 <= len && t.compare(i, 5, ";!tnx") == 0) {
+            tnxMode = true;
+            cur = -1;
+            curMeta = nullptr;
+            while (i < len && t[i] != '\n')
+                i++;
+            continue;
+        }
+        if (tnxMode) {
+            const size_t ls = i;
+            while (i < len && t[i] != '\n')
+                i++;
+            size_t le = i;
+            while (le > ls && (t[le - 1] == '\r' || t[le - 1] == ' ' || t[le - 1] == '\t'))
+                le--;
+            const std::string line = t.substr(ls, le - ls);
+            if (line.empty() || line[0] == '#')
+                continue;
+            if (line.size() >= 2 && line.front() == '[' && line.back() == ']') {
+                out.push_back(2);
+                pushMeta();
+                cur = (int)out.size() - 1;
+                if (metaOut) {
+                    curMeta = &metaOut->back();
+                    curMeta->valid = true;
+                }
+                continue;
+            }
+            if (!curMeta)
+                continue;
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos)
+                continue;
+            const std::string key = line.substr(0, eq);
+            const std::string val = line.substr(eq + 1);
+            if (key == "name") {
+                curMeta->name = val;
+            } else if (key == "group") {
+                curMeta->group = val;
+            } else if (key == "note") {
+                curMeta->note = val;
+            } else if (key == "value") {
+                const std::vector<std::string> p = sfSplitStr(val, ';');
+                if (p.size() == 5) {
+                    TnxValueMeta vm;
+                    vm.name = p[0];
+                    vm.typeName = p[1];
+                    vm.type = sfTnxTypeId(p[1]);
+                    if (vm.type >= 0) {
+                        sfTnxParseNum(vm.type, p[2], vm.defBits);
+                        sfParseD(p[3], vm.minv);
+                        sfParseD(p[4], vm.maxv);
+                        curMeta->values.push_back(vm);
+                    }
+                }
+            } else if (key == "names") {
+                if (!curMeta->values.empty())
+                    curMeta->values.back().presets = val;
+            }
+            continue;
+        }
         if (t[i] == ';' || t[i] == '#' || (t[i] == '/' && i + 1 < len && t[i + 1] == '/') ||
             (t[i] == 'S' && i + 4 < len && t.compare(i, 5, "SFCE1") == 0)) {
             while (i < len && t[i] != '\n')
@@ -241,6 +450,7 @@ static void sfClassifyText(const std::string& t, std::vector<s8>& out) {
             if (i < len && t[i] == ']')
                 i++;
             out.push_back(-1);
+            pushMeta();
             cur = (int)out.size() - 1;
             continue;
         }
@@ -266,6 +476,7 @@ static void sfClassifyText(const std::string& t, std::vector<s8>& out) {
                 continue;
             if (cur < 0) {
                 out.push_back(1);
+                pushMeta();
                 cur = (int)out.size() - 1;
             }
             if (out[cur] < 0)
@@ -280,6 +491,7 @@ static void sfClassifyText(const std::string& t, std::vector<s8>& out) {
         if (wl > 0 && wl <= 8) {
             if (cur < 0) {
                 out.push_back(0);
+                pushMeta();
                 cur = (int)out.size() - 1;
             }
             if (out[cur] < 0)
@@ -289,6 +501,8 @@ static void sfClassifyText(const std::string& t, std::vector<s8>& out) {
         while (i < len && t[i] != '\n')
             i++;
     }
+    if (metaOut && metaOut->size() < out.size())
+        metaOut->resize(out.size());
 }
 
 constexpr const char* kUiIni = "sdmc:/switch/sfcheat/state/ui.ini";
@@ -357,14 +571,15 @@ public:
     u32 helperVersion = 0, heartbeat = 0;
     u64 mainBase = 0, heapBase = 0;
     u64 sessionId = 0; // per-launch token from the game module (ASLR address)
-    int count = 0, supported = 0, sfceFiles = 0, txtFiles = 0;
+    int count = 0, supported = 0, sfceFiles = 0, txtFiles = 0, tnxFiles = 0;
     u64 loadedTid = 0, loadedContent = 0;
     u32 lastError = 0;
     std::string note;
     std::string sourceLabel;
     std::vector<std::string> names;
     std::vector<u8> enabled;
-    std::vector<s8> kinds; // v1.4.0: 1 SFCE value record, 0 native code, -1 empty
+    std::vector<s8> kinds; // v1.4.0: 1 SFCE value record, 0 native code, -1 empty, 2 TNX
+    std::vector<TnxMeta> tnxMeta; // v3: aligned with entries (valid for kind 2)
 
     // True only when an application (a game or a shell host) is running.
     static bool gameRunning() {
@@ -395,6 +610,7 @@ public:
         names.clear();
         enabled.clear();
         kinds.clear();
+        tnxMeta.clear();
         sourceLabel.clear();
     }
 
@@ -684,6 +900,72 @@ public:
         return R_SUCCEEDED(kaihenReadApplicationMemory(&ro, proc, link, &out, sizeof(out)));
     }
 
+    // v3: service one synchronous code read/write request from the helper
+    // (the helper cannot read hidden code / cannot always write it itself).
+    // ro:dmnt only accepts a range inside ONE memory region, so split at
+    // region boundaries (pattern scan chunks may span adjacent regions).
+    u64 appRegionEnd(u64 a) {
+        MemoryInfo mi;
+        if (R_SUCCEEDED(kaihenQueryApplicationMemory(&ro, proc, a, &mi)) && mi.size > 0 &&
+            a >= mi.addr && a < mi.addr + mi.size)
+            return mi.addr + mi.size;
+        return a + 0x1000;
+    }
+    bool serviceCode(const SfLink& l) {
+        if (l.code_state != 1 && l.code_state != 2)
+            return true;
+        u32 n = l.code_size;
+        if (n > 0x10000)
+            n = 0x10000;
+        Result rc = 0;
+        u32 off = 0;
+        while (off < n && R_SUCCEEDED(rc)) {
+            const u64 a = l.code_addr + off;
+            const u64 b = l.code_buf + off;
+            if (a < l.code_addr || b < l.code_buf) {
+                rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+                break;
+            }
+            u32 step = n - off;
+            const u64 ae = appRegionEnd(a), be = appRegionEnd(b);
+            if (ae <= a || be <= b) {
+                rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+                break;
+            }
+            if (ae - a < step)
+                step = (u32)(ae - a);
+            if (be - b < step)
+                step = (u32)(be - b);
+            static std::vector<u8> io;
+            io.resize(step ? step : 1);
+            if (l.code_state == 1) { // read code -> helper buffer
+                rc = kaihenReadApplicationMemory(&ro, proc, a, io.data(), step);
+                if (R_SUCCEEDED(rc))
+                    rc = kaihenWriteApplicationMemory(&ro, proc, b, io.data(), step);
+            } else { // write helper buffer -> code
+                rc = kaihenReadApplicationMemory(&ro, proc, b, io.data(), step);
+                if (R_SUCCEEDED(rc))
+                    rc = kaihenWriteApplicationMemory(&ro, proc, a, io.data(), step);
+            }
+        if (R_FAILED(rc) || step == 0) {
+            logLine("codeio: %s addr=%016llx buf=%016llx size=%x step=%x off=%x rc=0x%x",
+                    l.code_state == 1 ? "read" : "write", (unsigned long long)a,
+                    (unsigned long long)b, n, step, off, (u32)rc);
+            if (step == 0)
+                rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+            break;
+        }
+            off += step;
+        }
+        if (n == 0)
+            rc = 0;
+        const u32 result = R_SUCCEEDED(rc) ? 0u : (u32)rc;
+        writeAt(offsetof(SfLink, code_result), &result, sizeof(result));
+        const u32 st = 3;
+        writeAt(offsetof(SfLink, code_state), &st, sizeof(st));
+        return R_SUCCEEDED(rc);
+    }
+
     // One command round-trip: args + optional payload, then bump command_id.
     // waitMs: how long to wait for the module to finish (scan ops take longer).
     bool send(u32 op, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0, const void* payload = nullptr,
@@ -730,11 +1012,15 @@ public:
         const int loops = waitMs > 0 ? waitMs * 2 : 600;
         for (int i = 0; i < loops; i++) {
             SfLink l;
-            if (readLink(l) && l.done_id == next) {
-                lastError = l.error;
-                if (outLink)
-                    *outLink = l;
-                return true;
+            if (readLink(l)) {
+                if (l.code_state == 1 || l.code_state == 2)
+                    serviceCode(l);
+                if (l.done_id == next) {
+                    lastError = l.error;
+                    if (outLink)
+                        *outLink = l;
+                    return true;
+                }
             }
             svcSleepThread(1000000);
         }
@@ -742,11 +1028,15 @@ public:
         return false;
     }
 
-    // Read every .txt / .sfce in one directory (sorted by name). Returns the
-    // number of non-empty files appended; 0 means the directory has no cheats.
-    int readCheatDir(const char* dirPath, std::string& text, int& txtN, int& sfceN) {
+    // Read every .txt / .sfce / .tnx in one directory (sorted by name). Returns
+    // the number of non-empty files appended; 0 means the directory has no cheats.
+    // .tnx (TalNX2 trainer) files are wrapped in ;!tnx markers so the core can
+    // tell them apart from Atmosphere/SFCE text.
+    int readCheatDir(const char* dirPath, std::string& text, int& txtN, int& sfceN,
+                     int& tnxN) {
         txtN = 0;
         sfceN = 0;
+        tnxN = 0;
         DIR* d = opendir(dirPath);
         if (!d)
             return 0;
@@ -760,11 +1050,16 @@ public:
                 files.emplace_back(n); // SFCE1 groups are parsed by the core module
                 continue;
             }
-            if (len > 4 && strcmp(n + len - 4, ".txt") == 0)
+            if (len > 4 && strcmp(n + len - 4, ".txt") == 0) {
                 files.emplace_back(n);
+                continue;
+            }
+            if (len > 4 && strcmp(n + len - 4, ".tnx") == 0)
+                files.emplace_back(n); // TalNX2 trainer
         }
         closedir(d);
         std::sort(files.begin(), files.end());
+        const size_t kTextBudget = 131000; // core SF_TEXT_MAX is 131072
         for (const auto& n : files) {
             char path[300];
             snprintf(path, sizeof(path), "%s/%s", dirPath, n.c_str());
@@ -779,19 +1074,25 @@ public:
             fclose(f);
             if (body.empty())
                 continue;
-            if (text.size() + body.size() + 1 > 23000)
+            const char* fn = n.c_str();
+            const size_t len = strlen(fn);
+            const bool isSfce = len > 5 && strcmp(fn + len - 5, ".sfce") == 0;
+            const bool isTnx = len > 4 && strcmp(fn + len - 4, ".tnx") == 0;
+            const std::string wrapped =
+                isTnx ? (";!tnx\n" + body + "\n;!tnx-end\n") : body;
+            if (text.size() + wrapped.size() + 1 > kTextBudget)
                 break; // protocol budget: stop adding further files
             if (!text.empty())
                 text += "\n";
-            text += body;
-            const char* fn = n.c_str();
-            const size_t len = strlen(fn);
-            if (len > 5 && strcmp(fn + len - 5, ".sfce") == 0)
+            text += wrapped;
+            if (isSfce)
                 sfceN++;
+            else if (isTnx)
+                tnxN++;
             else
                 txtN++;
         }
-        return txtN + sfceN;
+        return txtN + sfceN + tnxN;
     }
 
     bool ready() {
@@ -822,7 +1123,7 @@ public:
             return;
         }
         std::string text;
-        txtFiles = sfceFiles = 0;
+        txtFiles = sfceFiles = tnxFiles = 0;
         // v1.4.0: bring old seedswap cheats + the v1.3.0 ce-custom.sfce into the
         // sfcheat cheat dir first, so nothing disappears from the list.
         sfMigrateLegacyCheats(contentTid);
@@ -832,7 +1133,7 @@ public:
         // directory of its own, loading the host's cheats cross-contaminates
         // games (for example Wilds showing Ocarina of Time cheats).
         snprintf(cdir, sizeof(cdir), "%s/cheats/%016llx", kRootDir, (unsigned long long)contentTid);
-        int got = readCheatDir(cdir, text, txtFiles, sfceFiles);
+        int got = readCheatDir(cdir, text, txtFiles, sfceFiles, tnxFiles);
         if (got > 0) {
             snprintf(cdir, sizeof(cdir), "/switch/sfcheat/cheats/%016llx/", (unsigned long long)contentTid);
             sourceLabel = cdir;
@@ -840,7 +1141,7 @@ public:
         if (got == 0) {
             snprintf(cdir, sizeof(cdir), "sdmc:/switch/seedswap/cheats/%016llx",
                      (unsigned long long)contentTid);
-            got = readCheatDir(cdir, text, txtFiles, sfceFiles);
+            got = readCheatDir(cdir, text, txtFiles, sfceFiles, tnxFiles);
             if (got > 0) {
                 snprintf(cdir, sizeof(cdir), L("/switch/seedswap/cheats/%016llx/（旧路径）"),
                          (unsigned long long)contentTid);
@@ -868,13 +1169,15 @@ public:
             names.clear();
             enabled.clear();
             kinds.clear();
+            tnxMeta.clear();
             return;
         }
-        if (text.size() > 24000)
-            text.resize(24000);
+        if (text.size() > 131000)
+            text.resize(131000);
         // v1.4.0: per-entry kind (SFCE value record vs native code) for the
-        // "adjust cheat value" list.
-        sfClassifyText(text, kinds);
+        // "adjust cheat value" list. v3: also parses .tnx metadata for UI.
+        tnxMeta.clear();
+        sfClassifyText(text, kinds, &tnxMeta);
         const u32 crc = crcText(text);
 
         // Ask the module what it already holds: if the cheat text is identical
@@ -896,7 +1199,7 @@ public:
         if (reuse) {
             count = entries;
         } else {
-            if (!send(SfOp_LoadBegin)) {
+            if (!send(SfOp_LoadBegin, 0, 0, 0, 0, nullptr, 0, nullptr, 20000)) {
                 note = L("无法与内存助手对话");
                 logLine("upload: LoadBegin failed");
                 return;
@@ -951,14 +1254,23 @@ public:
             kinds.resize(count, -1);
         else if ((int)kinds.size() > count)
             kinds.resize(count);
+        if ((int)tnxMeta.size() < count)
+            tnxMeta.resize(count);
+        else if ((int)tnxMeta.size() > count)
+            tnxMeta.resize(count);
+        for (int i = 0; i < count; i++)
+            if (i >= (int)kinds.size() || kinds[i] != 2)
+                tnxMeta[i] = TnxMeta{};
 
         // Same game session -> the switches the user left on come back on and
         // are pushed to the module again (a new session starts all OFF).
         const int restored = restoreMask();
         pushMask();
-        send(SfOp_Tick);
+        send(SfOp_Tick, 0, 0, 0, 0, nullptr, 0, nullptr, 20000);
         flushCodeQueue();
 
+        logLine("load: dir=%s bytes=%zu txt=%d sfce=%d tnx=%d", sourceLabel.c_str(), text.size(),
+                txtFiles, sfceFiles, tnxFiles);
         logLine("open: host=%016llx content=%016llx found=%d pid=%llu entries=%d reuse=%d "
                 "main=%016llx heap=%016llx session=%016llx restored=%d",
                 (unsigned long long)tid, (unsigned long long)contentTid, contentFound ? 1 : 0,
@@ -969,11 +1281,11 @@ public:
 
         char line[192];
         if (restored > 0)
-            snprintf(line, sizeof(line), L("已载入 %d 项（txt %d / sfce %d）· 已恢复开启 %d 项"), count,
-                     txtFiles, sfceFiles, restored);
+            snprintf(line, sizeof(line), L("已载入 %d 项（txt %d / sfce %d / tnx %d）· 已恢复开启 %d 项"), count,
+                     txtFiles, sfceFiles, tnxFiles, restored);
         else
-            snprintf(line, sizeof(line), L("已载入 %d 项（txt %d 个 / sfce %d 个）"), count, txtFiles,
-                     sfceFiles);
+            snprintf(line, sizeof(line), L("已载入 %d 项（txt %d 个 / sfce %d 个 / tnx %d 个）"), count, txtFiles,
+                     sfceFiles, tnxFiles);
         note = line;
     }
 
@@ -1104,7 +1416,7 @@ public:
                 continue;
             enabled[i] = on ? 1 : 0;
             pushMask();
-            send(SfOp_Tick);
+            send(SfOp_Tick, 0, 0, 0, 0, nullptr, 0, nullptr, 20000);
             flushCodeQueue();
             saveMask();
             logLine("cheat: enable-by-name %s -> %d (idx %d)", n.c_str(), on ? 1 : 0, i);
@@ -1146,7 +1458,7 @@ public:
             return;
         enabled[idx] = on ? 1 : 0;
         pushMask();
-        send(SfOp_Tick);
+        send(SfOp_Tick, 0, 0, 0, 0, nullptr, 0, nullptr, 20000);
         flushCodeQueue();
         saveMask();
         const EntryStatus s = status(idx);
@@ -1154,6 +1466,24 @@ public:
                 idx, names[idx].c_str(), on ? "on" : "off", s.supported() ? 1 : 0,
                 (unsigned long long)s.writes, (unsigned long long)s.fails,
                 (unsigned long long)s.addr, (unsigned long long)s.val);
+        if (idx < (int)kinds.size() && kinds[idx] == 2) {
+            int vc = 0, ac = 0, ec = 0;
+            bool applied = false;
+            u64 la = 0;
+            u32 okN = 0, failN = 0;
+            if (tnxInfo(idx, vc, ac, applied, ec, la, okN, failN)) {
+                logLine("tnx[%d] %s applied=%d err=%d(%s) acts=%d vals=%d addr=%016llx ok=%u fail=%u",
+                        idx, names[idx].c_str(), applied ? 1 : 0, ec, sfTnxErrName(ec), ac, vc,
+                        (unsigned long long)la, okN, failN);
+                if (ec != 0 || !applied) {
+                    std::string d;
+                    if (tnxDiag(idx, d))
+                        logLine("tnxdiag[%d] %s", idx, d.c_str());
+                    else
+                        logLine("tnxdiag[%d] unavailable (helper build too old?)", idx);
+                }
+            }
+        }
     }
 
     struct EntryStatus {
@@ -1297,6 +1627,51 @@ public:
         if (!send(SfOp_MemWrite, addr, (u64)width, value, 0, nullptr, 0, &o, 2000) || o.error)
             return false;
         return o.rets[0] != 0;
+    }
+
+    // ---- v3 TalNX2 .tnx value helpers ----
+    bool tnxInfo(int idx, int& valCount, int& actCount, bool& applied, int& errCode,
+                 u64& lastAddr, u32& okN, u32& failN) {
+        SfLink o;
+        if (!send(SfOp_TnxInfo, (u64)idx, 0, 0, 0, nullptr, 0, &o, 2000) || o.error)
+            return false;
+        if (!o.rets[0])
+            return false;
+        valCount = (int)o.rets[1];
+        actCount = (int)o.rets[2];
+        applied = o.rets[3] != 0;
+        errCode = (int)o.rets[4];
+        lastAddr = o.rets[5];
+        okN = (u32)o.rets[6];
+        failN = (u32)o.rets[7];
+        return true;
+    }
+
+    bool tnxValGet(int idx, int valIdx, int& type, u64& bits) {
+        SfLink o;
+        if (!send(SfOp_TnxValGet, (u64)idx, (u64)valIdx, 0, 0, nullptr, 0, &o, 2000) || o.error)
+            return false;
+        type = (int)o.rets[0];
+        bits = o.rets[1];
+        return true;
+    }
+
+    int tnxValSet(int idx, int valIdx, u64 bits) {
+        SfLink o;
+        if (!send(SfOp_TnxValSet, (u64)idx, (u64)valIdx, bits, 0, nullptr, 0, &o, 20000))
+            return 0xEE;
+        return (int)o.rets[1];
+    }
+
+    bool tnxDiag(int idx, std::string& out) {
+        SfLink o;
+        if (!send(SfOp_TnxDiag, (u64)idx, 0, 0, 0, nullptr, 0, &o, 2000) || o.error)
+            return false;
+        if (!o.rets[0])
+            return false;
+        o.data[sizeof(o.data) - 1] = 0;
+        out.assign((const char*)o.data);
+        return !out.empty();
     }
 
     int watchCount() {
@@ -1656,6 +2031,8 @@ struct CeState {
     std::string nameText;
     int nameRow = 0, nameCol = 0;
     int cheatEntry = -1; // engine cheat entry index
+    int cheatValIdx = 0; // v3: TNX value index being edited via keypad (target 5)
+    int keypadReturn = 0; // 0 = old detail page, 1 = TalNX2-style panel (ListGui)
     std::string cheatName; // v1.4.0: group name of the cheat entry being edited
     std::string message;
 };
@@ -2138,15 +2515,448 @@ static void ceNameCommit();
 static void ceNameCancel();
 
 // ---------------------------------------------------------------------------
+// TalNX2-style popup panel geometry (shared by the main panel and tool pages)
+// ---------------------------------------------------------------------------
+static constexpr s32 kPanelMargin = 8;
+static constexpr s32 kPanelW = 432;
+static constexpr s32 kPanelX = kPanelMargin;
+static constexpr s32 kPad = 14;
+static constexpr s32 kCX = kPanelX + kPad;      // 22
+static constexpr s32 kCW = kPanelW - 2 * kPad;  // 404
+static constexpr s32 kBarY = 8, kBarH = 52;
+static constexpr s32 kPanelY = 64, kPanelH = 648;
+static constexpr s32 kTabY = 130, kTabH = 28;
+static constexpr s32 kContentTop = 168, kContentBottom = 662;
+static constexpr s32 kContentH = kContentBottom - kContentTop;
+static constexpr s32 kCardGap = 5;
+static constexpr s32 kToolCount = 4;
+static constexpr s32 kSettingCount = 4;
+// Tool subpages have no tab strip: content starts right below the status line.
+static constexpr s32 kPageContentTop = 138;
+static constexpr s32 kPageContentBottom = 662;
+static constexpr s32 kPageContentH = kPageContentBottom - kPageContentTop;
+
+static u64 tnxPageMs() {
+    static const u64 f = armGetSystemTickFreq();
+    static const u64 t0 = armGetSystemTick();
+    return f ? ((armGetSystemTick() - t0) * 1000ull) / f : 0;
+}
+
+// Shared TalNX2-style rounded popup list used by the "工具" subpages so they
+// stay inside the same popup layer (same chrome, cards, touch scrolling and
+// right-aligned layer coordinates) instead of falling back to the old Tesla
+// full-frame list.
+class TnxListGui : public tsl::Gui {
+public:
+    struct Row {
+        std::string title, sub, value;
+        bool error = false;
+        bool disabled = false;
+        bool chevron = true;
+        int id = -1;
+    };
+
+    tsl::elm::Element* createUI() override;
+    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
+                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override;
+    void drawPage(tsl::gfx::Renderer* r);
+
+protected:
+    virtual void build() = 0;
+    virtual void onAction(int id) = 0;
+    virtual void onBack() = 0;
+    void selectFirstActionable();
+    void setTitle(const std::string& t) { m_title = t; }
+    void setSubtitle(const std::string& s) { m_sub = s; }
+    void addRow(const std::string& title, const std::string& sub = std::string(),
+                const std::string& value = std::string(), int id = -1, bool error = false,
+                bool disabled = false, bool chevron = true) {
+        Row r;
+        r.title = title;
+        r.sub = sub;
+        r.value = value;
+        r.id = id;
+        r.error = error;
+        r.disabled = disabled;
+        r.chevron = chevron;
+        m_rows.push_back(std::move(r));
+    }
+    void clearRows() { m_rows.clear(); }
+    void resetScroll() { m_scroll = m_scrollTarget = 0; }
+
+    std::string m_title, m_sub;
+    std::vector<Row> m_rows;
+
+private:
+    struct Hit {
+        int kind = 0; // 1 row, 2 back capsule
+        int idx = 0;
+        s32 x = 0, y = 0, w = 0, h = 0;
+    };
+    void moveSelection(int dir);
+    void ensureSelectedVisible();
+    s32 rowHeight(const Row& r) const;
+
+    std::vector<Hit> m_hits;
+    std::vector<s32> m_itemY, m_itemH;
+    int m_selected = 0;
+    float m_scroll = 0, m_scrollTarget = 0;
+    float m_contentH = 0;
+    bool m_touchDown = false, m_dragging = false, m_scrolled = false;
+    s32 m_downX = 0, m_downY = 0, m_lastY = 0;
+    float m_dragStart = 0;
+};
+
+class TnxPageElement : public tsl::elm::Element {
+public:
+    explicit TnxPageElement(TnxListGui* owner) : m_owner(owner) {}
+    void layout(u16 parentX, u16 parentY, u16 parentWidth, u16 parentHeight) override {
+        this->setBoundaries(parentX, parentY, parentWidth, parentHeight);
+    }
+    tsl::elm::Element* requestFocus(tsl::elm::Element*, tsl::FocusDirection) override { return nullptr; }
+    void draw(tsl::gfx::Renderer* r) override {
+        if (m_owner)
+            m_owner->drawPage(r);
+    }
+private:
+    TnxListGui* m_owner = nullptr;
+};
+
+tsl::elm::Element* TnxListGui::createUI() {
+    m_rows.clear();
+    m_title.clear();
+    m_sub.clear();
+    m_hits.clear();
+    m_itemY.clear();
+    m_itemH.clear();
+    m_scroll = m_scrollTarget = 0;
+    m_contentH = 0;
+    m_touchDown = m_dragging = m_scrolled = false;
+    m_selected = 0;
+    build();
+    if (m_title.empty())
+        m_title = "NX2-Cheat";
+    selectFirstActionable();
+    return new TnxPageElement(this);
+}
+
+s32 TnxListGui::rowHeight(const Row& r) const {
+    return r.sub.empty() ? 44 : 58;
+}
+
+void TnxListGui::selectFirstActionable() {
+    m_selected = 0;
+    for (int i = 0; i < (int)m_rows.size(); i++) {
+        if (!m_rows[i].disabled && m_rows[i].id >= 0) {
+            m_selected = i;
+            return;
+        }
+    }
+}
+
+void TnxListGui::moveSelection(int dir) {
+    const int n = (int)m_rows.size();
+    if (n <= 0)
+        return;
+    int i = m_selected;
+    for (int k = 0; k < n; k++) {
+        i += dir;
+        if (i < 0)
+            i = n - 1;
+        if (i >= n)
+            i = 0;
+        if (!m_rows[i].disabled && m_rows[i].id >= 0) {
+            m_selected = i;
+            break;
+        }
+    }
+    ensureSelectedVisible();
+}
+
+void TnxListGui::ensureSelectedVisible() {
+    if (m_selected < 0 || m_selected >= (int)m_itemY.size())
+        return;
+    s32 maxS = (s32)m_contentH - kPageContentH;
+    if (maxS < 0)
+        maxS = 0;
+    s32 top = m_itemY[m_selected];
+    s32 bottom = top + m_itemH[m_selected];
+    if (top < (s32)m_scrollTarget + kPageContentTop)
+        m_scrollTarget = (float)(top - kPageContentTop);
+    else if (bottom > (s32)m_scrollTarget + kPageContentBottom)
+        m_scrollTarget = (float)(bottom - kPageContentBottom);
+    if (m_scrollTarget < 0)
+        m_scrollTarget = 0;
+    if (m_scrollTarget > maxS)
+        m_scrollTarget = (float)maxS;
+}
+
+bool TnxListGui::handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
+                             HidAnalogStickState analogStickL, HidAnalogStickState analogStickR) {
+    (void)keysHeld;
+    (void)analogStickL;
+    (void)analogStickR;
+
+    if (keysDown & HidNpadButton_B) {
+        onBack();
+        return true;
+    }
+    if (keysDown & HidNpadButton_Up) {
+        moveSelection(-1);
+        return true;
+    }
+    if (keysDown & HidNpadButton_Down) {
+        moveSelection(1);
+        return true;
+    }
+    if (keysDown & HidNpadButton_A) {
+        if (m_selected >= 0 && m_selected < (int)m_rows.size()) {
+            const Row& r = m_rows[m_selected];
+            if (!r.disabled && r.id >= 0) {
+                const int id = r.id;
+                onAction(id);
+                return true;
+            }
+        }
+        return true;
+    }
+
+    // Touch coordinates arrive in 1280x720 screen space; the overlay layer is
+    // placed at the right edge (ult::layerEdge = 832 logical px) so subtract it
+    // to get coordinates local to our 448x720 frame.
+    const s32 edge = (s32)ult::layerEdge;
+    const bool rawTouch = (touchPos.x != 0 || touchPos.y != 0);
+    s32 tx = (s32)touchPos.x - edge;
+    const s32 ty = (s32)touchPos.y;
+    const bool touching = rawTouch && tx >= 0 && tx < 448;
+
+    auto hitTest = [&](s32 x, s32 y, Hit& out) -> bool {
+        for (int i = (int)m_hits.size() - 1; i >= 0; i--) {
+            const Hit& h = m_hits[i];
+            if (x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h) {
+                out = h;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (!touching) {
+        if (m_touchDown) {
+            const bool dragged = m_dragging || m_scrolled;
+            const s32 ux = m_downX, uy = m_downY;
+            m_touchDown = false;
+            m_dragging = false;
+            m_scrolled = false;
+            if (!dragged) {
+                Hit h;
+                if (hitTest(ux, uy, h)) {
+                    if (h.kind == 2) {
+                        onBack();
+                        return true;
+                    }
+                    if (h.kind == 1 && h.idx >= 0 && h.idx < (int)m_rows.size()) {
+                        const Row& r = m_rows[h.idx];
+                        if (!r.disabled && r.id >= 0) {
+                            m_selected = h.idx;
+                            const int id = r.id;
+                            onAction(id);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    if (!m_touchDown) {
+        m_touchDown = true;
+        m_dragging = false;
+        m_scrolled = false;
+        m_downX = tx;
+        m_downY = m_lastY = ty;
+        m_dragStart = m_scrollTarget;
+    } else {
+        const s32 dy = ty - m_downY;
+        m_lastY = ty;
+        if (!m_dragging && (dy > 8 || dy < -8))
+            m_dragging = true;
+        if (m_dragging) {
+            m_scrolled = true;
+            float maxS = m_contentH - (float)kPageContentH;
+            if (maxS < 0)
+                maxS = 0;
+            m_scrollTarget = m_dragStart - (float)dy;
+            if (m_scrollTarget < 0)
+                m_scrollTarget = 0;
+            if (m_scrollTarget > maxS)
+                m_scrollTarget = maxS;
+            m_scroll = m_scrollTarget;
+        }
+    }
+    return false;
+}
+
+void TnxListGui::drawPage(tsl::gfx::Renderer* r) {
+    using FC = tsl::FullColor;
+    const FC panelCol(15, 18, 27, 226);
+    const FC edgeCol(255, 255, 255, 60);
+    const FC cardCol(255, 255, 255, 18);
+    const FC chosenCol(58, 122, 246, 92);
+    const FC heldCol(58, 122, 246, 150);
+    const FC accent(96, 158, 255, 255);
+    const FC dim(200, 208, 224, 205);
+    const FC text(255, 255, 255, 255);
+    const FC good(98, 220, 140, 255);
+    const FC bad(255, 138, 120, 255);
+    const FC lineCol(255, 255, 255, 30);
+    const FC fieldCol(0, 0, 0, 110);
+
+    m_hits.clear();
+    r->clearScreen();
+
+    // separate gradient title bar
+    r->drawRoundedRect(kPanelX, kBarY, kPanelW, kBarH, 16, edgeCol);
+    r->drawGradientRect(kPanelX + 1, kBarY + 1, kPanelW - 2, kBarH - 2, 15,
+                        FC(30, 72, 140, 248), FC(18, 42, 86, 248));
+    {
+        const std::string t = ceFitText(r, m_title, 20, kPanelW - 24 - 54 - 12);
+        r->drawString(t, false, kCX, r->getVerticalCenterBaseline(kBarY, kBarH, 20), 20, text);
+    }
+    const s32 closeX = kPanelX + kPanelW - 12 - 54;
+    const s32 closeY = kBarY + (kBarH - 26) / 2;
+    r->drawRoundedRect(closeX, closeY, 54, 26, 13, FC(255, 255, 255, 42));
+    {
+        std::string cl = std::string("B  ") + L("返回");
+        const s32 tw = r->getTextDimensions(cl, false, 12).first;
+        r->drawString(cl, false, closeX + (54 - tw) / 2,
+                      r->getVerticalCenterBaseline(closeY, 26, 12), 12, text);
+    }
+    m_hits.push_back({2, 0, closeX, closeY, 54, 26});
+
+    // main glass panel
+    r->drawRoundedRect(kPanelX, kPanelY, kPanelW, kPanelH, 18, edgeCol);
+    r->drawRoundedRect(kPanelX + 1, kPanelY + 1, kPanelW - 2, kPanelH - 2, 17, panelCol);
+
+    {
+        const s32 sw = r->getTextDimensions(m_sub, false, 12).first;
+        r->drawString(ceFitText(r, m_sub, 12, kCW), false, kCX,
+                      r->getVerticalCenterBaseline(86, 26, 12), 12, dim);
+        (void)sw;
+    }
+    r->drawRect(kCX, 124, kCW, 1, lineCol);
+
+    // content layout & scroll
+    const int n = (int)m_rows.size();
+    m_itemY.assign(n, 0);
+    m_itemH.assign(n, 0);
+    s32 total = 0;
+    for (int i = 0; i < n; i++) {
+        m_itemH[i] = rowHeight(m_rows[i]);
+        m_itemY[i] = kPageContentTop + total;
+        total += m_itemH[i] + (i + 1 < n ? kCardGap : 0);
+    }
+    m_contentH = (float)total;
+    s32 maxS = total - kPageContentH;
+    if (maxS < 0)
+        maxS = 0;
+    if (m_scrollTarget < 0)
+        m_scrollTarget = 0;
+    if (m_scrollTarget > maxS)
+        m_scrollTarget = (float)maxS;
+    if (!m_dragging) {
+        const float d = m_scrollTarget - m_scroll;
+        if (d > 0.3f || d < -0.3f)
+            m_scroll += d * 0.35f;
+        else
+            m_scroll = m_scrollTarget;
+    }
+    if (m_scroll < 0)
+        m_scroll = 0;
+    if (m_scroll > maxS)
+        m_scroll = (float)maxS;
+
+    r->enableScissoring(kCX, kPageContentTop, kCW, kPageContentH);
+    for (int i = 0; i < n; i++) {
+        const Row& row = m_rows[i];
+        const s32 y = (s32)(m_itemY[i] - m_scroll);
+        const s32 h = m_itemH[i];
+        if (y + h < kPageContentTop - 2 || y > kPageContentBottom + 2)
+            continue;
+        const bool active = (i == m_selected) && !row.disabled && row.id >= 0;
+        const bool pressed = m_touchDown && !m_scrolled &&
+                             m_downX >= kCX && m_downX < kCX + kCW &&
+                             m_downY >= y && m_downY < y + h;
+        if (active)
+            r->drawRoundedRect(kCX - 1, y - 1, kCW + 2, h + 2, 11, FC(96, 158, 255, 190));
+        r->drawRoundedRect(kCX, y, kCW, h, 10,
+                           active ? chosenCol : (pressed ? heldCol : cardCol));
+
+        // value pill / right label
+        s32 rightW = 0;
+        if (!row.value.empty()) {
+            std::string v = ceFitText(r, row.value, 12, 108);
+            const s32 vw = r->getTextDimensions(v, false, 12).first;
+            const s32 pw = vw + 20;
+            const s32 px = kCX + kCW - 12 - pw;
+            const s32 py = y + (h - 24) / 2;
+            r->drawRoundedRect(px, py, pw, 24, 12, row.error ? FC(255, 138, 120, 44) : FC(255, 255, 255, 26));
+            r->drawString(v, false, px + 10, r->getVerticalCenterBaseline(py, 24, 12), 12,
+                          row.error ? bad : text);
+            rightW = pw + 6;
+        } else if (row.chevron && !row.disabled) {
+            rightW = 14;
+            const char* chev = ">";
+            const s32 cw = r->getTextDimensions(chev, false, 16).first;
+            r->drawString(chev, false, kCX + kCW - 12 - cw, r->getVerticalCenterBaseline(y, h, 16),
+                          16, accent);
+        }
+        const s32 textX = kCX + 12;
+        const s32 maxTW = kCW - 24 - rightW;
+        if (row.sub.empty()) {
+            r->drawString(ceFitText(r, row.title, 15, maxTW), false, textX,
+                          r->getVerticalCenterBaseline(y, h, 15), 15, text);
+        } else {
+            r->drawString(ceFitText(r, row.title, 15, maxTW), false, textX,
+                          r->getVerticalCenterBaseline(y + 8, 24, 15), 15, text);
+            r->drawString(ceFitText(r, row.sub, 12, maxTW), false, textX,
+                          r->getVerticalCenterBaseline(y + 33, 17, 12), 12, row.error ? bad : dim);
+        }
+
+        // clip hit rect to content viewport
+        s32 y0 = std::max(y, kPageContentTop);
+        s32 y1 = std::min(y + h, kPageContentBottom);
+        if (y1 - y0 >= 1)
+            m_hits.push_back({1, i, kCX, y0, kCW, y1 - y0});
+    }
+    r->disableScissoring();
+
+    if (n == 0) {
+        r->drawRoundedRect(kCX, kPageContentTop, kCW, 62, 10, cardCol);
+        r->drawString(L("没有可用项目"), false, kCX + 12,
+                      r->getVerticalCenterBaseline(kPageContentTop, 62, 15), 15, dim);
+        m_contentH = 0;
+    }
+
+    r->drawRect(kCX, 666, kCW, 1, lineCol);
+    {
+        const std::string left = std::string("[A] ") + L("选择") + "  [B] " + L("返回");
+        r->drawString(left, false, kCX, r->getVerticalCenterBaseline(668, 42, 12), 12, dim);
+        const std::string right = std::string("↑↓ ") + L("滚动");
+        const s32 tw = r->getTextDimensions(right, false, 12).first;
+        r->drawString(right, false, kCX + kCW - tw, r->getVerticalCenterBaseline(668, 42, 12),
+                      12, dim);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CE pages
 // ---------------------------------------------------------------------------
-class CeGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
+class CeGui : public TnxListGui {
+protected:
+    void build() override {
         Engine& e = Engine::get();
-        auto* frame = new tsl::elm::OverlayFrame(L("内存工具 CE"), L("扫描 · 监视 · 锁定"));
-        auto* list = new tsl::elm::List();
-
         const bool ready = e.ceReady();
         const Engine::ScanMeta sm = ready ? e.scanMeta() : Engine::ScanMeta{};
         const u32 scanN = sm.count;
@@ -2170,289 +2980,245 @@ public:
             }
         }
 
-        list->addItem(new tsl::elm::CategoryHeader(ready ? L("内存助手已连接") : L("内存助手未连接")));
-        if (!g_ce.message.empty())
-            list->addItem(new tsl::elm::ListItem(g_ce.message));
+        setTitle(L("内存工具 CE"));
+        setSubtitle(g_ce.message.empty() ? std::string(L("扫描 · 监视 · 锁定")) : g_ce.message);
 
         const auto& t = ceType();
-        snprintf(line, sizeof(line), L("数据类型: %s  点按切换 ›"), t.name);
-        auto* typeRow = new tsl::elm::ListItem(line);
-        typeRow->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.message.clear();
-                tsl::changeTo<CeTypeGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(typeRow);
+        addRow(t.name, ready ? L("内存助手已连接 · 点按切换数据类型") : L("内存助手未连接 · 点按切换数据类型"),
+               std::string(), 0);
 
-        auto* first = new tsl::elm::ListItem(L("首次扫描（输入数值）"));
-        first->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                Engine& e = Engine::get();
-                if (!e.ceReady())
-                    return true;
-                const auto& t = ceType();
-                g_ce.keypadTarget = 0;
-                g_ce.keypadTitle = std::string(L("首次扫描")) + " · " + t.name;
-                g_ce.keypadType = t.typeId;
-                g_ce.input.clear();
-                g_ce.message.clear();
-                g_ce.kpRow = 0;
-                g_ce.kpCol = 0;
-                tsl::changeTo<KeypadGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(first);
+        addRow(L("首次扫描（输入数值）"),
+               ready ? std::string(L("按当前数据类型搜索内存")) : std::string(L("内存助手未连接")),
+               std::string(), 1, false, !ready);
 
-        snprintf(line, sizeof(line), L("再次扫描（当前候选 %u 条）"), scanN);
-        auto* next = new tsl::elm::ListItem(line);
-        next->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                Engine& e = Engine::get();
-                if (!e.ceReady())
-                    return true;
-                if (e.scanCount() == 0) {
-                    g_ce.message = L("请先做一次首次扫描");
-                    tsl::changeTo<CeGui>();
-                    return true;
-                }
-                g_ce.message.clear();
-                tsl::changeTo<CeFilterGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(next);
+        snprintf(line, sizeof(line), L("当前候选 %u 条"), scanN);
+        addRow(L("再次扫描"), line, std::string(), 2, false, !ready);
 
-        snprintf(line, sizeof(line), L("查看扫描结果（%u 条）"), scanN);
-        auto* results = new tsl::elm::ListItem(line);
-        results->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                Engine& e = Engine::get();
-                if (!e.ceReady())
-                    return true;
-                if (e.scanCount() == 0) {
-                    g_ce.message = L("还没有扫描结果");
-                    tsl::changeTo<CeGui>();
-                    return true;
-                }
-                g_ce.message.clear();
-                g_ce.resultsPage = 0;
-                tsl::changeTo<CeResultsGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(results);
+        addRow(L("查看扫描结果"), line, std::string(), 3, false, !ready);
+        snprintf(line, sizeof(line), L("%d 项"), watchN);
+        addRow(L("监视与锁定"), std::string(), line, 4, false, !ready);
 
-        snprintf(line, sizeof(line), L("监视与锁定（%d 项）"), watchN);
-        auto* watch = new tsl::elm::ListItem(line);
-        watch->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.message.clear();
-                tsl::changeTo<CeWatchGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(watch);
-
-        char pline[128];
         if (g_ce.ptrTarget)
-            snprintf(pline, sizeof(pline), L("指针扫描（目标 %016llx）"), (unsigned long long)g_ce.ptrTarget);
+            snprintf(line, sizeof(line), "%016llx", (unsigned long long)g_ce.ptrTarget);
         else
-            snprintf(pline, sizeof(pline), L("指针扫描（先选择目标）"));
-        auto* ptrRow = new tsl::elm::ListItem(pline);
-        ptrRow->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.message.clear();
-                tsl::changeTo<CePtrGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(ptrRow);
+            snprintf(line, sizeof(line), "%s", L("先选择目标"));
+        addRow(L("指针扫描"), L("CE 值 → 多级指针链"), line, 5);
 
-        auto* clear = new tsl::elm::ListItem(L("清除当前扫描结果"));
-        clear->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                Engine& e = Engine::get();
-                if (e.ceReady())
-                    e.scanClear();
-                g_ce.message = L("已清除扫描结果");
-                tsl::changeTo<CeGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(clear);
-
-        auto* back = new tsl::elm::ListItem(L("返回金手指列表"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.message.clear();
-                tsl::changeTo<ListGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(back);
-
-        frame->setContent(list);
-        return frame;
+        addRow(L("清除当前扫描结果"), L("不会删除监视项"), std::string(), 6, false, !ready);
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld; (void)touchPos; (void)analogStickL; (void)analogStickR; if (keysDown & HidNpadButton_B) {
+    void onAction(int id) override {
+        Engine& e = Engine::get();
+        if (id == 0) {
             g_ce.message.clear();
-            tsl::changeTo<ListGui>();
-            return true;
+            tsl::changeTo<CeTypeGui>();
+            return;
         }
-        return false;
+        if (!e.ceReady())
+            return;
+        if (id == 1) {
+            const auto& t = ceType();
+            g_ce.keypadTarget = 0;
+            g_ce.keypadTitle = std::string(L("首次扫描")) + " · " + t.name;
+            g_ce.keypadType = t.typeId;
+            g_ce.input.clear();
+            g_ce.message.clear();
+            g_ce.kpRow = 0;
+            g_ce.kpCol = 0;
+            tsl::changeTo<KeypadGui>();
+        } else if (id == 2) {
+            if (e.scanCount() == 0) {
+                g_ce.message = L("请先做一次首次扫描");
+                tsl::changeTo<CeGui>();
+                return;
+            }
+            g_ce.message.clear();
+            tsl::changeTo<CeFilterGui>();
+        } else if (id == 3) {
+            if (e.scanCount() == 0) {
+                g_ce.message = L("还没有扫描结果");
+                tsl::changeTo<CeGui>();
+                return;
+            }
+            g_ce.message.clear();
+            g_ce.resultsPage = 0;
+            tsl::changeTo<CeResultsGui>();
+        } else if (id == 4) {
+            g_ce.message.clear();
+            tsl::changeTo<CeWatchGui>();
+        } else if (id == 5) {
+            g_ce.message.clear();
+            tsl::changeTo<CePtrGui>();
+        } else if (id == 6) {
+            e.scanClear();
+            g_ce.message = L("已清除扫描结果");
+            tsl::changeTo<CeGui>();
+        }
+    }
+
+    void onBack() override {
+        g_ce.message.clear();
+        tsl::changeTo<ListGui>();
     }
 };
 
-class CeTypeGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
-        auto* frame = new tsl::elm::OverlayFrame(L("数据类型"), L("首次扫描 / 再次扫描共用"));
-        auto* list = new tsl::elm::List();
-        list->addItem(new tsl::elm::CategoryHeader(L("选择数值类型")));
+class CeTypeGui : public TnxListGui {
+protected:
+    void build() override {
+        setTitle(L("数据类型"));
+        setSubtitle(L("首次扫描 / 再次扫描共用"));
         for (int i = 0; i < kCeTypeCount; i++) {
             const auto& t = kCeTypes[i];
-            char line[64];
-            snprintf(line, sizeof(line), "%s  %s", i == g_ce.typeIdx ? "●" : "  ", t.name);
-            auto* row = new tsl::elm::ListItem(line);
             char vb[48];
             snprintf(vb, sizeof(vb), L("%d 位 · %s"), t.width * 8,
                      t.isFloat ? L("浮点") : (t.isSigned ? L("有符号整数") : L("无符号整数")));
-            row->setValue(vb);
-            const int idx = i;
-            row->setClickListener([idx](u64 keys) {
-                if (keys & HidNpadButton_A) {
-                    Engine& e = Engine::get();
-                    if (idx != g_ce.typeIdx) {
-                        g_ce.typeIdx = idx;
-                        if (e.ceReady() && e.scanCount() > 0) {
-                            e.scanClear();
-                            g_ce.message = L("已切换类型并清除旧扫描结果");
-                        } else {
-                            g_ce.message.clear();
-                        }
-                    }
-                    tsl::changeTo<CeGui>();
-                    return true;
-                }
-                return false;
-            });
-            list->addItem(row);
+            addRow(std::string(i == g_ce.typeIdx ? L("● ") : "  ") + t.name, std::string(), vb, i);
         }
-        auto* back = new tsl::elm::ListItem(L("返回 CE 工具"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                tsl::changeTo<CeGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(back);
-        frame->setContent(list);
-        return frame;
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld; (void)touchPos; (void)analogStickL; (void)analogStickR; if (keysDown & HidNpadButton_B) {
-            tsl::changeTo<CeGui>();
-            return true;
+    void onAction(int id) override {
+        Engine& e = Engine::get();
+        if (id >= 0 && id < kCeTypeCount) {
+            if (id != g_ce.typeIdx) {
+                g_ce.typeIdx = id;
+                if (e.ceReady() && e.scanCount() > 0) {
+                    e.scanClear();
+                    g_ce.message = L("已切换类型并清除旧扫描结果");
+                } else {
+                    g_ce.message.clear();
+                }
+            }
         }
-        return false;
+        tsl::changeTo<CeGui>();
     }
+
+    void onBack() override { tsl::changeTo<CeGui>(); }
 };
 
-class CeFilterGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
+class CeFilterGui : public TnxListGui {
+protected:
+    void build() override {
         Engine& e = Engine::get();
         const u32 n = e.ceReady() ? e.scanCount() : 0;
         char sub[96];
         snprintf(sub, sizeof(sub), L("当前候选 %u 条 · 选择比较条件"), n);
-        auto* frame = new tsl::elm::OverlayFrame(L("再次扫描"), sub);
-        auto* list = new tsl::elm::List();
+        setTitle(L("再次扫描"));
+        setSubtitle(sub);
         for (int i = 0; i < kCeCmpCount; i++) {
             const auto& c = kCeCmps[i];
-            auto* row = new tsl::elm::ListItem(c.name);
-            if (!c.needsValue)
-                row->setValue(L("直接筛选"));
-            const int idx = i;
-            row->setClickListener([idx](u64 keys) {
-                if (keys & HidNpadButton_A) {
-                    Engine& e = Engine::get();
-                    if (!e.ceReady())
-                        return true;
-                    g_ce.compareIdx = idx;
-                    const auto& c = kCeCmps[idx];
-                    const auto& t = ceType();
-                    g_ce.message.clear();
-                    if (!c.needsValue) {
-                        g_ce.pendingKind = 2;
-                        g_ce.pendingType = t.typeId;
-                        g_ce.pendingValue = 0;
-                        g_ce.pendingCmp = c.code;
-                        g_ce.busyDesc = std::string(L("再次扫描")) + " · " + c.name;
-                        g_ce.busyFrames = 0;
-                        tsl::changeTo<CeBusyGui>();
-                    } else {
-                        g_ce.keypadTarget = 1;
-                        g_ce.keypadTitle = std::string(L("再次扫描")) + " · " + c.name;
-                        g_ce.keypadType = t.typeId;
-                        g_ce.input.clear();
-                        g_ce.kpRow = 0;
-                        g_ce.kpCol = 0;
-                        tsl::changeTo<KeypadGui>();
-                    }
-                    return true;
-                }
-                return false;
-            });
-            list->addItem(row);
+            addRow(c.name, c.needsValue ? L("输入数值比较") : L("无需输入值，直接筛选"),
+                   c.needsValue ? std::string() : std::string(L("直接")), i);
         }
-        auto* back = new tsl::elm::ListItem(L("返回 CE 工具"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                tsl::changeTo<CeGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(back);
-        frame->setContent(list);
-        return frame;
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld; (void)touchPos; (void)analogStickL; (void)analogStickR; if (keysDown & HidNpadButton_B) {
-            tsl::changeTo<CeGui>();
+    void onAction(int id) override {
+        if (id < 0 || id >= kCeCmpCount)
+            return;
+        Engine& e = Engine::get();
+        if (!e.ceReady())
+            return;
+        g_ce.compareIdx = id;
+        const auto& c = kCeCmps[id];
+        const auto& t = ceType();
+        g_ce.message.clear();
+        if (!c.needsValue) {
+            g_ce.pendingKind = 2;
+            g_ce.pendingType = t.typeId;
+            g_ce.pendingValue = 0;
+            g_ce.pendingCmp = c.code;
+            g_ce.busyDesc = std::string(L("再次扫描")) + " · " + c.name;
+            g_ce.busyFrames = 0;
+            tsl::changeTo<CeBusyGui>();
+        } else {
+            g_ce.keypadTarget = 1;
+            g_ce.keypadTitle = std::string(L("再次扫描")) + " · " + c.name;
+            g_ce.keypadType = t.typeId;
+            g_ce.input.clear();
+            g_ce.kpRow = 0;
+            g_ce.kpCol = 0;
+            tsl::changeTo<KeypadGui>();
+        }
+    }
+
+    void onBack() override { tsl::changeTo<CeGui>(); }
+};
+// Lightweight popup chrome that hosts the existing custom-drawn keypad/name
+// views inside the same right-aligned TalNX2-style panel. Touch coordinates are
+// translated from 1280x720 screen space into the 448x720 layer space before
+// being forwarded to the child view.
+class TnxChromeElement : public tsl::elm::Element {
+public:
+    TnxChromeElement(tsl::elm::Element* child, void (*onBack)())
+        : m_child(child), m_back(onBack) {
+        if (m_child)
+            m_child->layout((u16)kPanelX, (u16)kPanelY, (u16)kPanelW, (u16)kPanelH);
+    }
+    ~TnxChromeElement() override { delete m_child; }
+
+    void layout(u16 parentX, u16 parentY, u16 parentWidth, u16 parentHeight) override {
+        this->setBoundaries(parentX, parentY, parentWidth, parentHeight);
+        if (m_child)
+            m_child->layout((u16)kPanelX, (u16)kPanelY, (u16)kPanelW, (u16)kPanelH);
+    }
+    tsl::elm::Element* requestFocus(tsl::elm::Element*, tsl::FocusDirection) override { return nullptr; }
+
+    void draw(tsl::gfx::Renderer* r) override {
+        using FC = tsl::FullColor;
+        const FC panelCol(15, 18, 27, 226);
+        const FC edgeCol(255, 255, 255, 60);
+        const FC lineCol(255, 255, 255, 30);
+        const FC text(255, 255, 255, 255);
+        r->clearScreen();
+        r->drawRoundedRect(kPanelX, kBarY, kPanelW, kBarH, 16, edgeCol);
+        r->drawGradientRect(kPanelX + 1, kBarY + 1, kPanelW - 2, kBarH - 2, 15,
+                            FC(30, 72, 140, 248), FC(18, 42, 86, 248));
+        r->drawString("NX2-Cheat", false, kCX, r->getVerticalCenterBaseline(kBarY, kBarH, 20), 20, text);
+        const s32 closeX = kPanelX + kPanelW - 12 - 54;
+        const s32 closeY = kBarY + (kBarH - 26) / 2;
+        r->drawRoundedRect(closeX, closeY, 54, 26, 13, FC(255, 255, 255, 42));
+        {
+            std::string cl = std::string("B  ") + L("返回");
+            const s32 tw = r->getTextDimensions(cl, false, 12).first;
+            r->drawString(cl, false, closeX + (54 - tw) / 2,
+                          r->getVerticalCenterBaseline(closeY, 26, 12), 12, text);
+        }
+        r->drawRoundedRect(kPanelX, kPanelY, kPanelW, kPanelH, 18, edgeCol);
+        r->drawRoundedRect(kPanelX + 1, kPanelY + 1, kPanelW - 2, kPanelH - 2, 17, panelCol);
+        r->drawRect(kCX, 124, kCW, 1, lineCol);
+        if (m_child) {
+            m_child->layout((u16)kPanelX, (u16)kPanelY, (u16)kPanelW, (u16)kPanelH);
+            m_child->draw(r);
+        }
+    }
+
+    bool onTouch(tsl::elm::TouchEvent ev, s32 cx, s32 cy, s32 px, s32 py,
+                 s32 ix, s32 iy) override {
+        const s32 edge = (s32)ult::layerEdge;
+        const s32 lx = cx - edge, ly = cy;
+        const s32 lpx = px - edge, lpy = py;
+        const s32 lix = ix - edge, liy = iy;
+        const s32 closeX = kPanelX + kPanelW - 12 - 54;
+        const s32 closeY = kBarY + (kBarH - 26) / 2;
+        if (ev == tsl::elm::TouchEvent::Release &&
+            lix >= closeX && lix < closeX + 54 && liy >= closeY && liy < closeY + 26) {
+            if (m_back)
+                m_back();
             return true;
         }
-        return false;
+        if (m_child && lx >= 0 && lx < 448)
+            return m_child->onTouch(ev, lx, ly, lpx, lpy, lix, liy);
+        return true;
     }
+
+private:
+    tsl::elm::Element* m_child = nullptr;
+    void (*m_back)() = nullptr;
 };
 
 class KeypadGui : public tsl::Gui {
 public:
     tsl::elm::Element* createUI() override {
-        // v1.4.0: title + subtitle are drawn (centred) by KeypadView itself;
-        // keeping the frame header empty avoids the doubled top line.
-        auto* frame = new tsl::elm::OverlayFrame(std::string(), std::string());
-        frame->setContent(new KeypadView());
-        return frame;
+        return new TnxChromeElement(new KeypadView(), [] { ceKeypadCancel(); });
     }
 
     bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
@@ -2486,7 +3252,6 @@ public:
         return true;
     }
 };
-
 // ---------------------------------------------------------------------------
 // v1.3.0: name editor (A-Z 0-9 _ - .) used when a CE watch / pointer chain is
 // added to the cheat list, or when a custom cheat is renamed.
@@ -2741,13 +3506,8 @@ public:
 class NameEditorGui : public tsl::Gui {
 public:
     tsl::elm::Element* createUI() override {
-        // v1.4.0: the page header is drawn (centred) by NameView itself, so the
-        // frame title/subtitle stay empty here.
-        auto* frame = new tsl::elm::OverlayFrame(std::string(), std::string());
-        frame->setContent(new NameView());
-        return frame;
+        return new TnxChromeElement(new NameView(), [] { ceNameCancel(); });
     }
-
     bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
                      HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
         (void)keysHeld;
@@ -2786,18 +3546,19 @@ public:
     }
 };
 
-class CeBusyGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
-        auto* frame = new tsl::elm::OverlayFrame(L("CE 内存工具"), L("正在搜索…"));
-        auto* list = new tsl::elm::List();
-        list->addItem(new tsl::elm::CategoryHeader(L("正在搜索内存，请稍候…")));
-        list->addItem(new tsl::elm::ListItem(g_ce.busyDesc.empty() ? L("扫描中") : g_ce.busyDesc));
-        list->addItem(new tsl::elm::ListItem(L("搜索完成后自动显示结果")));
-        frame->setContent(list);
-        return frame;
+class CeBusyGui : public TnxListGui {
+protected:
+    void build() override {
+        setTitle(L("CE 内存工具"));
+        setSubtitle(L("正在搜索…"));
+        addRow(g_ce.busyDesc.empty() ? L("扫描中") : g_ce.busyDesc, L("正在搜索内存，请稍候…"),
+               std::string(), -1, false, true);
+        addRow(L("搜索完成后自动显示结果"), std::string(), std::string(), -1, false, true);
     }
+    void onAction(int) override {}
+    void onBack() override {}
 
+public:
     void update() override {
         if (g_ce.busyFrames < 1) {
             g_ce.busyFrames++;
@@ -2865,108 +3626,68 @@ public:
     }
 };
 
-class CeResultsGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
+class CeResultsGui : public TnxListGui {
+    static constexpr u32 kPerPage = 6;
+    u32 m_pages = 1;
+
+protected:
+    void build() override {
         Engine& e = Engine::get();
         const u32 total = e.ceReady() ? e.scanCount() : 0;
-        constexpr u32 kPerPage = 6;
-        const u32 pages = total == 0 ? 1 : (total + kPerPage - 1) / kPerPage;
-        if (g_ce.resultsPage >= (int)pages)
-            g_ce.resultsPage = (int)pages - 1;
+        m_pages = total == 0 ? 1 : (total + kPerPage - 1) / kPerPage;
+        if (g_ce.resultsPage >= (int)m_pages)
+            g_ce.resultsPage = (int)m_pages - 1;
         if (g_ce.resultsPage < 0)
             g_ce.resultsPage = 0;
 
-        char sub[128];
+        char sub[160];
         const auto& t = ceType();
         if (!g_ce.message.empty())
             snprintf(sub, sizeof(sub), "%s · %s", t.name, g_ce.message.c_str());
         else
-            snprintf(sub, sizeof(sub), L("%s · 共 %u 条"), t.name, total);
+            snprintf(sub, sizeof(sub), L("%s · 共 %u 条 · 第 %d/%u 页"), t.name, total,
+                     g_ce.resultsPage + 1, m_pages);
+        setTitle(L("扫描结果"));
+        setSubtitle(sub);
 
-        auto* frame = new tsl::elm::OverlayFrame(L("扫描结果"), sub);
-        auto* list = new tsl::elm::List();
-
-        if (total == 0) {
-            list->addItem(new tsl::elm::ListItem(L("没有匹配结果")));
-        } else {
-            char line[128];
-            snprintf(line, sizeof(line), L("第 %d / %u 页（每页 %u 条，点按查看）"), g_ce.resultsPage + 1, pages, kPerPage);
-            list->addItem(new tsl::elm::CategoryHeader(line));
-            const u32 first = (u32)g_ce.resultsPage * kPerPage;
-            for (u32 k = 0; k < kPerPage && first + k < total; k++) {
-                const u32 idx = first + k;
-                u64 addr = 0, cur = 0;
-                if (!e.scanGet(idx, addr, cur))
-                    continue;
-                char title[96], subline[64];
-                snprintf(title, sizeof(title), L("#%u  值 %s"), idx, ceShort(cur, t.typeId).c_str());
-                snprintf(subline, sizeof(subline), "%016llx", (unsigned long long)addr);
-                auto* row = new CeRow(title, subline);
-                const int ridx = (int)idx;
-                row->setClickListener([ridx](u64 keys) {
-                    if (keys & HidNpadButton_A) {
-                        g_ce.detailResult = ridx;
-                        g_ce.message.clear();
-                        tsl::changeTo<CeResultDetailGui>();
-                        return true;
-                    }
-                    return false;
-                });
-                list->addItem(row);
-            }
+        if (total == 0)
+            addRow(L("没有匹配结果"), L("返回重新扫描"), std::string(), -1, false, true);
+        const u32 first = (u32)g_ce.resultsPage * kPerPage;
+        for (u32 k = 0; k < kPerPage && first + k < total; k++) {
+            const u32 idx = first + k;
+            u64 addr = 0, cur = 0;
+            if (!e.scanGet(idx, addr, cur))
+                continue;
+            char title[96], subline[64];
+            snprintf(title, sizeof(title), L("#%u  值 %s"), idx, ceShort(cur, t.typeId).c_str());
+            snprintf(subline, sizeof(subline), "%016llx", (unsigned long long)addr);
+            addRow(title, subline, std::string(), 1000 + (int)idx);
         }
-
-        if (g_ce.resultsPage > 0) {
-            auto* prev = new tsl::elm::ListItem(L("‹ 上一页"));
-            prev->setClickListener([](u64 keys) {
-                if (keys & HidNpadButton_A) {
-                    g_ce.resultsPage--;
-                    tsl::changeTo<CeResultsGui>();
-                    return true;
-                }
-                return false;
-            });
-            list->addItem(prev);
-        }
-        if (g_ce.resultsPage + 1 < (int)pages) {
+        if (g_ce.resultsPage > 0)
+            addRow(L("‹ 上一页"), std::string(), std::string(), 10);
+        if (g_ce.resultsPage + 1 < (int)m_pages) {
             char line[64];
-            snprintf(line, sizeof(line), L("下一页 ›（%d/%u）"), g_ce.resultsPage + 2, pages);
-            auto* next = new tsl::elm::ListItem(line);
-            next->setClickListener([](u64 keys) {
-                if (keys & HidNpadButton_A) {
-                    g_ce.resultsPage++;
-                    tsl::changeTo<CeResultsGui>();
-                    return true;
-                }
-                return false;
-            });
-            list->addItem(next);
+            snprintf(line, sizeof(line), L("第 %d / %u 页"), g_ce.resultsPage + 2, m_pages);
+            addRow(L("下一页 ›"), line, std::string(), 11);
         }
-        auto* back = new tsl::elm::ListItem(L("返回 CE 工具"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                tsl::changeTo<CeGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(back);
-        frame->setContent(list);
-        return frame;
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld; (void)touchPos; (void)analogStickL; (void)analogStickR; if (keysDown & HidNpadButton_B) {
-            tsl::changeTo<CeGui>();
-            return true;
+    void onAction(int id) override {
+        if (id >= 1000) {
+            g_ce.detailResult = id - 1000;
+            g_ce.message.clear();
+            tsl::changeTo<CeResultDetailGui>();
+        } else if (id == 10) {
+            g_ce.resultsPage--;
+            tsl::changeTo<CeResultsGui>();
+        } else if (id == 11) {
+            g_ce.resultsPage++;
+            tsl::changeTo<CeResultsGui>();
         }
-        return false;
     }
+
+    void onBack() override { tsl::changeTo<CeGui>(); }
 };
-
-// ---------------------------------------------------------------------------
 // v1.2.0: watch de-duplication (same address = one watch entry)
 // ---------------------------------------------------------------------------
 static int ceWatchSlotForAddr(u64 addr, int typeId, bool ptr) {
@@ -3817,151 +4538,111 @@ static bool sfNameIsSwitchOnly(const std::string& raw) {
     return false;
 }
 
-class CeResultDetailGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
+class CeResultDetailGui : public TnxListGui {
+    int m_idx = -1;
+    bool m_ok = false;
+    u64 m_addr = 0, m_cur = 0;
+
+protected:
+    void build() override {
         Engine& e = Engine::get();
         const auto& t = ceType();
-        auto* frame = new tsl::elm::OverlayFrame(L("结果详情"), L("查看并加入监视"));
-        auto* list = new tsl::elm::List();
+        m_idx = g_ce.detailResult;
+        m_addr = m_cur = 0;
+        m_ok = m_idx >= 0 && e.scanGet((u32)m_idx, m_addr, m_cur);
+        setTitle(L("结果详情"));
+        setSubtitle(g_ce.message.empty() ? std::string(L("查看并加入监视")) : g_ce.message);
+        if (!m_ok) {
+            addRow(L("读取结果失败（请重新扫描）"), std::string(), std::string(), -1, true, true);
+            return;
+        }
+        char line[160];
+        snprintf(line, sizeof(line), L("结果 #%d"), m_idx);
+        addRow(line, t.name, std::string(), -1, false, true, false);
+        snprintf(line, sizeof(line), "%016llx", (unsigned long long)m_addr);
+        addRow(L("地址"), line, std::string(), -1, false, true, false);
+        addRow(L("当前值"), std::string(), ceShort(m_cur, t.typeId), -1, false, true, false);
 
+        addRow(L("锁定为当前值"), L("加入监视并写入"), std::string(), 0);
+        addRow(L("输入锁定值并加入监视"), std::string(), std::string(), 1);
+        addRow(L("指针扫描此地址"), std::string(), std::string(), 2);
+    }
+
+    void onAction(int id) override {
+        Engine& e = Engine::get();
+        const auto& t = ceType();
         u64 addr = 0, cur = 0;
-        const int idx = g_ce.detailResult;
-        const bool ok = idx >= 0 && e.scanGet((u32)idx, addr, cur);
-        if (!ok) {
-            list->addItem(new tsl::elm::ListItem(L("读取结果失败（请重新扫描）")));
-        } else {
-            char line[128];
-            snprintf(line, sizeof(line), L("结果 #%d · %s"), idx, t.name);
-            list->addItem(new tsl::elm::CategoryHeader(line));
-            snprintf(line, sizeof(line), L("地址 %016llx"), (unsigned long long)addr);
-            list->addItem(new tsl::elm::ListItem(line));
-            snprintf(line, sizeof(line), L("当前值 %s"), ceShort(cur, t.typeId).c_str());
-            list->addItem(new tsl::elm::ListItem(line));
-
-            auto* lockCur = new tsl::elm::ListItem(L("锁定为当前值（加入监视）"));
-            lockCur->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                Engine& e = Engine::get();
-                const auto& t = ceType();
-                u64 addr = 0, cur = 0;
-                if (g_ce.detailResult < 0 || !e.scanGet((u32)g_ce.detailResult, addr, cur))
-                    return true;
-                char nm[64];
-                snprintf(nm, sizeof(nm), "CE-%08x", (unsigned)(addr & 0xFFFFFFFFull));
-                const int dup = ceWatchSlotForAddr(addr, t.typeId, false);
-                const int slot = dup >= 0 ? dup : e.watchAdd(addr, t.typeId, cur, true, nm, true);
-                if (slot < 0) {
-                    g_ce.message = L("添加监视失败（已达 32 项上限或内存助手未就绪）");
-                    tsl::changeTo<CeResultDetailGui>();
-                    return true;
-                }
-                if (dup >= 0)
-                    e.watchSet(dup, cur, true, true);
-                e.memWriteCe(addr, t.width, cur);
-                u64 rb = 0;
-                const bool rbOk = e.memReadCe(addr, t.width, rb);
-                e.saveWatches();
-                char msg[128];
-                if (dup >= 0)
-                    snprintf(msg, sizeof(msg), "%s", L("该地址已在监视中，已更新锁定值"));
-                else
-                    snprintf(msg, sizeof(msg), L("已加入监视并锁定为 %s%s"),
-                             ceShort(cur, t.typeId).c_str(),
-                             rbOk ? (rb == cur ? L("（已写入）") : L("（读回不一致）"))
-                                  : L("（读回失败）"));
-                g_ce.message = msg;
-                g_ce.detailWatch = slot;
-                logLine("ce: watch add slot=%d addr=%016llx val=%s lock=1", slot, (unsigned long long)addr,
-                        ceShort(cur, t.typeId).c_str());
-                tsl::changeTo<CeWatchDetailGui>();
-                return true;
-            });
-            list->addItem(lockCur);
-
-            auto* editAdd = new tsl::elm::ListItem(L("输入锁定值并加入监视…"));
-            editAdd->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                const auto& t = ceType();
-                u64 addr = 0, cur = 0;
-                Engine& e = Engine::get();
-                if (g_ce.detailResult < 0 || !e.scanGet((u32)g_ce.detailResult, addr, cur))
-                    return true;
-                g_ce.keypadTarget = 3;
-                g_ce.keypadResult = g_ce.detailResult;
-                g_ce.keypadWatch = -1;
-                g_ce.keypadType = t.typeId;
-                g_ce.input = ceInputText(cur, t.typeId);
-                g_ce.keypadTitle = L("加入监视 · 输入锁定值");
-                g_ce.message.clear();
-                g_ce.kpRow = 0;
-                g_ce.kpCol = 0;
-                tsl::changeTo<KeypadGui>();
-                return true;
-            });
-            list->addItem(editAdd);
-
-            auto* ptrScan = new tsl::elm::ListItem(L("指针扫描此地址"));
-            ptrScan->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                Engine& e = Engine::get();
-                const auto& t = ceType();
-                u64 addr = 0, cur = 0;
-                if (g_ce.detailResult < 0 || !e.scanGet((u32)g_ce.detailResult, addr, cur))
-                    return true;
-                g_ce.ptrTarget = addr;
-                g_ce.ptrType = t.typeId;
-                g_ce.ptrDepth = 3;
-                g_ce.ptrMaxOff = 0x4000;
-                g_ce.ptrChainIdx = -1;
-                g_ce.ptrPage = 0;
-                g_ce.message.clear();
-                tsl::changeTo<CePtrGui>();
-                return true;
-            });
-            list->addItem(ptrScan);
-        }
-
-        auto* back = new tsl::elm::ListItem(L("返回扫描结果"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                tsl::changeTo<CeResultsGui>();
-                return true;
+        if (g_ce.detailResult < 0 || !e.scanGet((u32)g_ce.detailResult, addr, cur))
+            return;
+        if (id == 0) {
+            char nm[64];
+            snprintf(nm, sizeof(nm), "CE-%08x", (unsigned)(addr & 0xFFFFFFFFull));
+            const int dup = ceWatchSlotForAddr(addr, t.typeId, false);
+            const int slot = dup >= 0 ? dup : e.watchAdd(addr, t.typeId, cur, true, nm, true);
+            if (slot < 0) {
+                g_ce.message = L("添加监视失败（已达 32 项上限或内存助手未就绪）");
+                tsl::changeTo<CeResultDetailGui>();
+                return;
             }
-            return false;
-        });
-        list->addItem(back);
-        frame->setContent(list);
-        return frame;
+            if (dup >= 0)
+                e.watchSet(dup, cur, true, true);
+            e.memWriteCe(addr, t.width, cur);
+            u64 rb = 0;
+            const bool rbOk = e.memReadCe(addr, t.width, rb);
+            e.saveWatches();
+            char msg[128];
+            if (dup >= 0)
+                snprintf(msg, sizeof(msg), "%s", L("该地址已在监视中，已更新锁定值"));
+            else
+                snprintf(msg, sizeof(msg), L("已加入监视并锁定为 %s%s"),
+                         ceShort(cur, t.typeId).c_str(),
+                         rbOk ? (rb == cur ? L("（已写入）") : L("（读回不一致）"))
+                              : L("（读回失败）"));
+            g_ce.message = msg;
+            g_ce.detailWatch = slot;
+            logLine("ce: watch add slot=%d addr=%016llx val=%s lock=1", slot, (unsigned long long)addr,
+                    ceShort(cur, t.typeId).c_str());
+            tsl::changeTo<CeWatchDetailGui>();
+        } else if (id == 1) {
+            g_ce.keypadTarget = 3;
+            g_ce.keypadResult = g_ce.detailResult;
+            g_ce.keypadWatch = -1;
+            g_ce.keypadType = t.typeId;
+            g_ce.input = ceInputText(cur, t.typeId);
+            g_ce.keypadTitle = L("加入监视 · 输入锁定值");
+            g_ce.message.clear();
+            g_ce.kpRow = 0;
+            g_ce.kpCol = 0;
+            tsl::changeTo<KeypadGui>();
+        } else if (id == 2) {
+            g_ce.ptrTarget = addr;
+            g_ce.ptrType = t.typeId;
+            g_ce.ptrDepth = 3;
+            g_ce.ptrMaxOff = 0x4000;
+            g_ce.ptrChainIdx = -1;
+            g_ce.ptrPage = 0;
+            g_ce.message.clear();
+            tsl::changeTo<CePtrGui>();
+        }
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld; (void)touchPos; (void)analogStickL; (void)analogStickR; if (keysDown & HidNpadButton_B) {
-            tsl::changeTo<CeResultsGui>();
-            return true;
-        }
-        return false;
-    }
+    void onBack() override { tsl::changeTo<CeResultsGui>(); }
 };
 
-class CeWatchGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
+class CeWatchGui : public TnxListGui {
+protected:
+    void build() override {
         Engine& e = Engine::get();
         const int n = e.ceReady() ? e.watchCount() : 0;
-        char sub[128];
-        snprintf(sub, sizeof(sub), L("共 %d 项 · 点按管理锁定 / 数值"), n);
-        auto* frame = new tsl::elm::OverlayFrame(L("监视与锁定"), sub);
-        auto* list = new tsl::elm::List();
+        char sub[160];
         if (!g_ce.message.empty())
-            list->addItem(new tsl::elm::ListItem(g_ce.message));
-        if (n == 0) {
-            list->addItem(new tsl::elm::ListItem(L("还没有监视项，先在扫描结果里添加")));
-        }
+            snprintf(sub, sizeof(sub), "%s", g_ce.message.c_str());
+        else
+            snprintf(sub, sizeof(sub), L("共 %d 项 · 点按管理锁定 / 数值"), n);
+        setTitle(L("监视与锁定"));
+        setSubtitle(sub);
+        if (n == 0)
+            addRow(L("还没有监视项"), L("先在扫描结果里添加"), std::string(), -1, false, true, false);
         int broken = 0;
         for (int i = 0; i < 32; i++) {
             Engine::WatchInfo w;
@@ -3974,310 +4655,203 @@ public:
             char subline[128];
             const char* st = !ok ? L("失效") : ((w.on && w.lock) ? L("已锁定") : (w.on ? L("已启用") : L("未启用")));
             if (!ok && w.ptr)
-                snprintf(subline, sizeof(subline), L("%016llx · %s · 指针链断开"), (unsigned long long)w.addr,
-                         st);
+                snprintf(subline, sizeof(subline), L("%016llx · %s · 指针链断开"), (unsigned long long)w.addr, st);
             else
-                snprintf(subline, sizeof(subline), "%016llx · %s · %s%s", (unsigned long long)w.addr, st,
+                snprintf(subline, sizeof(subline), L("%016llx · %s · %s%s"), (unsigned long long)w.addr, st,
                          w.ptr ? L("指针·") : "", ceTypeName(w.type).c_str());
-            const std::string right = ok ? ceShort(cur, w.type) : L("失效");
-            auto* row = new CeRow(w.name.empty() ? L("监视项") : w.name, subline, right);
-            row->setBroken(!ok);
-            const int idx = i;
-            row->setClickListener([idx](u64 keys) {
-                if (keys & HidNpadButton_A) {
-                    g_ce.detailWatch = idx;
-                    g_ce.message.clear();
-                    tsl::changeTo<CeWatchDetailGui>();
-                    return true;
-                }
-                return false;
-            });
-            list->addItem(row);
+            addRow(w.name.empty() ? L("监视项") : w.name, subline,
+                   ok ? ceShort(cur, w.type) : std::string(L("失效")), i, !ok);
         }
         if (broken > 0) {
             char label[128];
             snprintf(label, sizeof(label), L("删除全部失效项（%d 项）"), broken);
-            auto* delBroken = new tsl::elm::ListItem(label);
-            delBroken->setValue(L("清理"));
-            delBroken->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                Engine& e = Engine::get();
-                if (!e.ceReady()) {
-                    g_ce.message = L("内存助手未连接");
-                    tsl::changeTo<CeWatchGui>();
-                    return true;
-                }
-                int removed = 0;
-                for (int i = 31; i >= 0; i--) {
-                    Engine::WatchInfo w;
-                    if (!e.watchGet(i, w) || !w.used)
-                        continue;
-                    u64 cur = 0;
-                    if (w.addr == 0 || !e.memReadCe(w.addr, w.width, cur)) {
-                        if (e.watchDel(i))
-                            removed++;
-                    }
-                }
-                if (removed > 0)
-                    e.saveWatches();
-                char msg[128];
-                snprintf(msg, sizeof(msg), L("已删除 %d 项失效监视"), removed);
-                g_ce.message = msg;
-                logLine("ce: watch delete-broken removed=%d", removed);
-                tsl::changeTo<CeWatchGui>();
-                return true;
-            });
-            list->addItem(delBroken);
+            addRow(label, std::string(), L("清理"), 100, true);
         }
         const int dups = n > 0 ? ceDupWatchCount() : 0;
         if (dups > 0) {
             char label[128];
             snprintf(label, sizeof(label), L("清理重复监视项（%d 项）"), dups);
-            auto* dedupe = new tsl::elm::ListItem(label);
-            dedupe->setValue(L("清理"));
-            dedupe->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                const int removed = ceDedupeWatches();
-                char msg[128];
-                snprintf(msg, sizeof(msg), L("已删除 %d 项重复监视"), removed);
-                g_ce.message = msg;
-                tsl::changeTo<CeWatchGui>();
-                return true;
-            });
-            list->addItem(dedupe);
+            addRow(label, std::string(), L("清理"), 101);
         }
-        auto* back = new tsl::elm::ListItem(L("返回 CE 工具"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.message.clear();
-                tsl::changeTo<CeGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(back);
-        frame->setContent(list);
-        return frame;
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld; (void)touchPos; (void)analogStickL; (void)analogStickR; if (keysDown & HidNpadButton_B) {
+    void onAction(int id) override {
+        if (id >= 0 && id < 32) {
+            g_ce.detailWatch = id;
             g_ce.message.clear();
-            tsl::changeTo<CeGui>();
-            return true;
+            tsl::changeTo<CeWatchDetailGui>();
+            return;
         }
-        return false;
+        Engine& e = Engine::get();
+        if (id == 100) {
+            if (!e.ceReady()) {
+                g_ce.message = L("内存助手未连接");
+                tsl::changeTo<CeWatchGui>();
+                return;
+            }
+            int removed = 0;
+            for (int i = 31; i >= 0; i--) {
+                Engine::WatchInfo w;
+                if (!e.watchGet(i, w) || !w.used)
+                    continue;
+                u64 cur = 0;
+                if (w.addr == 0 || !e.memReadCe(w.addr, w.width, cur)) {
+                    if (e.watchDel(i))
+                        removed++;
+                }
+            }
+            if (removed > 0)
+                e.saveWatches();
+            char msg[128];
+            snprintf(msg, sizeof(msg), L("已删除 %d 项失效监视"), removed);
+            g_ce.message = msg;
+            logLine("ce: watch delete-broken removed=%d", removed);
+            tsl::changeTo<CeWatchGui>();
+        } else if (id == 101) {
+            const int removed = ceDedupeWatches();
+            char msg[128];
+            snprintf(msg, sizeof(msg), L("已删除 %d 项重复监视"), removed);
+            g_ce.message = msg;
+            tsl::changeTo<CeWatchGui>();
+        }
+    }
+
+    void onBack() override {
+        g_ce.message.clear();
+        tsl::changeTo<CeGui>();
     }
 };
 
-class CeWatchDetailGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
+class CeWatchDetailGui : public TnxListGui {
+protected:
+    void build() override {
         Engine& e = Engine::get();
         Engine::WatchInfo w;
         const int idx = g_ce.detailWatch;
         const bool ok = idx >= 0 && e.watchGet(idx, w) && w.used;
-        auto* frame = new tsl::elm::OverlayFrame(L("监视详情"), ok && !w.name.empty() ? w.name.c_str() : L("监视项"));
-        auto* list = new tsl::elm::List();
-        if (!g_ce.message.empty())
-            list->addItem(new tsl::elm::ListItem(g_ce.message));
-
+        setTitle(L("监视详情"));
+        std::string sub = !g_ce.message.empty() ? g_ce.message
+                                                : (ok && !w.name.empty() ? w.name : std::string(L("监视项")));
+        setSubtitle(sub);
         if (!ok) {
-            list->addItem(new tsl::elm::ListItem(L("该监视项已不存在")));
-        } else {
-            char line[128];
-            if (w.ptr)
-                snprintf(line, sizeof(line), L("指针地址 %016llx%s"), (unsigned long long)w.addr,
-                         w.addr ? "" : L("（链失效）"));
-            else
-                snprintf(line, sizeof(line), L("地址 %016llx"), (unsigned long long)w.addr);
-            list->addItem(new tsl::elm::ListItem(line));
-            u64 cur = 0;
-            const bool readOk = w.addr != 0 && e.memReadCe(w.addr, w.width, cur);
-            snprintf(line, sizeof(line), L("类型 %s · %s"), ceTypeName(w.type).c_str(),
-                     w.ptr ? L("多级指针链") : L("直接地址"));
-            list->addItem(new tsl::elm::ListItem(line));
-            snprintf(line, sizeof(line), L("当前值 %s"), readOk ? ceShort(cur, w.type).c_str() : L("读取失败"));
-            list->addItem(new tsl::elm::ListItem(line));
-            snprintf(line, sizeof(line), L("锁定值 %s"), ceShort(w.value, w.type).c_str());
-            list->addItem(new tsl::elm::ListItem(line));
+            addRow(L("该监视项已不存在"), std::string(), std::string(), -1, true, true, false);
+            return;
+        }
+        char line[160];
+        if (w.ptr)
+            snprintf(line, sizeof(line), L("指针地址 %016llx%s"), (unsigned long long)w.addr,
+                     w.addr ? "" : L("（链失效）"));
+        else
+            snprintf(line, sizeof(line), L("地址 %016llx"), (unsigned long long)w.addr);
+        addRow(line, std::string(), std::string(), -1, false, true, false);
+        u64 cur = 0;
+        const bool readOk = w.addr != 0 && e.memReadCe(w.addr, w.width, cur);
+        snprintf(line, sizeof(line), L("类型 %s · %s"), ceTypeName(w.type).c_str(),
+                 w.ptr ? L("多级指针链") : L("直接地址"));
+        addRow(line, std::string(), std::string(), -1, false, true, false);
+        addRow(L("当前值"), std::string(), readOk ? ceShort(cur, w.type) : std::string(L("读取失败")),
+               -1, !readOk, true, false);
+        addRow(L("锁定值"), std::string(), ceShort(w.value, w.type), -1, false, true, false);
 
-            const bool locked = w.on && w.lock;
-            auto* toggle = new tsl::elm::ListItem(locked ? L("锁定: 开（点按关闭）") : L("锁定: 关（点按开启）"));
-            toggle->setValue(locked ? L("运行中") : L("已停止"));
-            toggle->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                Engine& e = Engine::get();
-                Engine::WatchInfo w;
-                const int idx = g_ce.detailWatch;
-                if (idx < 0 || !e.watchGet(idx, w) || !w.used)
-                    return true;
-                const bool newOn = !(w.on && w.lock);
-                if (!e.watchSet(idx, w.value, newOn, newOn)) {
-                    g_ce.message = L("切换锁定失败（内存助手未响应）");
-                    tsl::changeTo<CeWatchDetailGui>();
-                    return true;
-                }
-                if (newOn) {
-                    const bool wr = e.memWriteCe(w.addr, w.width, w.value);
-                    u64 rb = 0;
-                    const bool rd = e.memReadCe(w.addr, w.width, rb);
-                    char msg[128];
-                    snprintf(msg, sizeof(msg), "%s", wr ? (rd && rb == w.value ? L("已锁定并写入") : L("已锁定（读回不一致）"))
-                                                         : L("已锁定但写入失败（地址可能不可写）"));
-                    g_ce.message = msg;
-                } else {
-                    g_ce.message = L("已停止锁定");
-                }
-                e.saveWatches();
-                logLine("ce: watch toggle idx=%d locked=%d", idx, newOn ? 1 : 0);
+        const bool locked = w.on && w.lock;
+        addRow(L("锁定"), locked ? L("点按关闭") : L("点按开启"),
+               locked ? L("运行中") : L("已停止"), 0);
+        addRow(L("修改锁定值…"), std::string(), std::string(), 1);
+        addRow(L("立即写入一次"), std::string(), std::string(), 2);
+        addRow(L("加入金手指列表…"), std::string(), std::string(), 3);
+        addRow(L("以该地址做指针扫描"), std::string(), std::string(), 4);
+        addRow(L("删除监视"), std::string(), L("删除"), 5, true);
+    }
+
+    void onAction(int id) override {
+        Engine& e = Engine::get();
+        Engine::WatchInfo w;
+        const int idx = g_ce.detailWatch;
+        if (idx < 0 || !e.watchGet(idx, w) || !w.used)
+            return;
+        if (id == 0) {
+            const bool newOn = !(w.on && w.lock);
+            if (!e.watchSet(idx, w.value, newOn, newOn)) {
+                g_ce.message = L("切换锁定失败（内存助手未响应）");
                 tsl::changeTo<CeWatchDetailGui>();
-                return true;
-            });
-            list->addItem(toggle);
-
-            auto* edit = new tsl::elm::ListItem(L("修改锁定值…"));
-            edit->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                Engine& e = Engine::get();
-                Engine::WatchInfo w;
-                const int idx = g_ce.detailWatch;
-                if (idx < 0 || !e.watchGet(idx, w) || !w.used)
-                    return true;
-                g_ce.keypadTarget = 2;
-                g_ce.keypadWatch = idx;
-                g_ce.keypadType = w.type;
-                g_ce.input = ceInputText(w.value, w.type);
-                g_ce.keypadTitle = L("修改锁定值");
-                g_ce.message.clear();
-                g_ce.kpRow = 0;
-                g_ce.kpCol = 0;
-                tsl::changeTo<KeypadGui>();
-                return true;
-            });
-            list->addItem(edit);
-
-            auto* writeOnce = new tsl::elm::ListItem(L("立即写入一次"));
-            writeOnce->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                Engine& e = Engine::get();
-                Engine::WatchInfo w;
-                const int idx = g_ce.detailWatch;
-                if (idx < 0 || !e.watchGet(idx, w) || !w.used)
-                    return true;
+                return;
+            }
+            if (newOn) {
                 const bool wr = e.memWriteCe(w.addr, w.width, w.value);
                 u64 rb = 0;
                 const bool rd = e.memReadCe(w.addr, w.width, rb);
                 char msg[128];
-                if (!wr)
-                    snprintf(msg, sizeof(msg), L("写入失败（地址可能不可写）"));
-                else if (rd && rb == w.value)
-                    snprintf(msg, sizeof(msg), L("已写入 %s"), ceShort(w.value, w.type).c_str());
-                else if (rd)
-                    snprintf(msg, sizeof(msg), L("写入后读回 %s（不一致）"), ceShort(rb, w.type).c_str());
-                else
-                    snprintf(msg, sizeof(msg), L("已写入但读回失败"));
+                snprintf(msg, sizeof(msg), "%s", wr ? (rd && rb == w.value ? L("已锁定并写入") : L("已锁定（读回不一致）"))
+                                                     : L("已锁定但写入失败（地址可能不可写）"));
                 g_ce.message = msg;
-                logLine("ce: watch write-once idx=%d ok=%d val=%s", idx, wr ? 1 : 0,
-                        ceShort(w.value, w.type).c_str());
-                tsl::changeTo<CeWatchDetailGui>();
-                return true;
-            });
-            list->addItem(writeOnce);
-
-            auto* addCheat = new tsl::elm::ListItem(L("加入金手指列表…"));
-            addCheat->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                Engine& e = Engine::get();
-                Engine::WatchInfo w;
-                const int idx = g_ce.detailWatch;
-                if (idx < 0 || !e.watchGet(idx, w) || !w.used)
-                    return true;
-                g_ce.nameTarget = 1;
-                g_ce.nameText = w.name.empty() ? std::string("CHEAT") : w.name;
-                g_ce.nameRow = 0;
-                g_ce.nameCol = 0;
-                g_ce.message.clear();
-                tsl::changeTo<NameEditorGui>();
-                return true;
-            });
-            list->addItem(addCheat);
-
-            auto* ptrScanWatch = new tsl::elm::ListItem(L("以该地址做指针扫描"));
-            ptrScanWatch->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                Engine& e = Engine::get();
-                Engine::WatchInfo w;
-                const int idx = g_ce.detailWatch;
-                if (idx < 0 || !e.watchGet(idx, w) || !w.used)
-                    return true;
-                if (!w.addr) {
-                    g_ce.message = L("该监视地址无效，无法作为指针扫描目标");
-                    tsl::changeTo<CeWatchDetailGui>();
-                    return true;
-                }
-                g_ce.ptrTarget = w.addr;
-                g_ce.ptrType = w.type;
-                g_ce.ptrDepth = 3;
-                g_ce.ptrMaxOff = 0x4000;
-                g_ce.ptrChainIdx = -1;
-                g_ce.ptrPage = 0;
-                g_ce.message.clear();
-                tsl::changeTo<CePtrGui>();
-                return true;
-            });
-            list->addItem(ptrScanWatch);
-
-            auto* del = new tsl::elm::ListItem(L("删除监视"));
-            del->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                Engine& e = Engine::get();
-                const int idx = g_ce.detailWatch;
-                if (idx >= 0)
-                    e.watchDel(idx);
-                e.saveWatches();
-                g_ce.message = L("已删除监视项");
-                g_ce.detailWatch = -1;
-                tsl::changeTo<CeWatchGui>();
-                return true;
-            });
-            list->addItem(del);
-        }
-
-        auto* back = new tsl::elm::ListItem(L("返回监视列表"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.message.clear();
-                tsl::changeTo<CeWatchGui>();
-                return true;
+            } else {
+                g_ce.message = L("已停止锁定");
             }
-            return false;
-        });
-        list->addItem(back);
-        frame->setContent(list);
-        return frame;
+            e.saveWatches();
+            logLine("ce: watch toggle idx=%d locked=%d", idx, newOn ? 1 : 0);
+            tsl::changeTo<CeWatchDetailGui>();
+        } else if (id == 1) {
+            g_ce.keypadTarget = 2;
+            g_ce.keypadWatch = idx;
+            g_ce.keypadType = w.type;
+            g_ce.input = ceInputText(w.value, w.type);
+            g_ce.keypadTitle = L("修改锁定值");
+            g_ce.message.clear();
+            g_ce.kpRow = 0;
+            g_ce.kpCol = 0;
+            tsl::changeTo<KeypadGui>();
+        } else if (id == 2) {
+            const bool wr = e.memWriteCe(w.addr, w.width, w.value);
+            u64 rb = 0;
+            const bool rd = e.memReadCe(w.addr, w.width, rb);
+            char msg[128];
+            if (!wr)
+                snprintf(msg, sizeof(msg), L("写入失败（地址可能不可写）"));
+            else if (rd && rb == w.value)
+                snprintf(msg, sizeof(msg), L("已写入 %s"), ceShort(w.value, w.type).c_str());
+            else if (rd)
+                snprintf(msg, sizeof(msg), L("写入后读回 %s（不一致）"), ceShort(rb, w.type).c_str());
+            else
+                snprintf(msg, sizeof(msg), L("已写入但读回失败"));
+            g_ce.message = msg;
+            logLine("ce: watch write-once idx=%d ok=%d val=%s", idx, wr ? 1 : 0,
+                    ceShort(w.value, w.type).c_str());
+            tsl::changeTo<CeWatchDetailGui>();
+        } else if (id == 3) {
+            g_ce.nameTarget = 1;
+            g_ce.nameText = w.name.empty() ? std::string("CHEAT") : w.name;
+            g_ce.nameRow = 0;
+            g_ce.nameCol = 0;
+            g_ce.message.clear();
+            tsl::changeTo<NameEditorGui>();
+        } else if (id == 4) {
+            if (!w.addr) {
+                g_ce.message = L("该监视地址无效，无法作为指针扫描目标");
+                tsl::changeTo<CeWatchDetailGui>();
+                return;
+            }
+            g_ce.ptrTarget = w.addr;
+            g_ce.ptrType = w.type;
+            g_ce.ptrDepth = 3;
+            g_ce.ptrMaxOff = 0x4000;
+            g_ce.ptrChainIdx = -1;
+            g_ce.ptrPage = 0;
+            g_ce.message.clear();
+            tsl::changeTo<CePtrGui>();
+        } else if (id == 5) {
+            e.watchDel(idx);
+            e.saveWatches();
+            g_ce.message = L("已删除监视项");
+            g_ce.detailWatch = -1;
+            tsl::changeTo<CeWatchGui>();
+        }
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld; (void)touchPos; (void)analogStickL; (void)analogStickR; if (keysDown & HidNpadButton_B) {
-            g_ce.message.clear();
-            tsl::changeTo<CeWatchGui>();
-            return true;
-        }
-        return false;
+    void onBack() override {
+        g_ce.message.clear();
+        tsl::changeTo<CeWatchGui>();
     }
 };
-
 // ---------------------------------------------------------------------------
 // Keypad actions (defined after the pages so changeTo<T>() can see them)
 // ---------------------------------------------------------------------------
@@ -4297,7 +4871,12 @@ static void ceKeypadCancel() {
         tsl::changeTo<CeResultDetailGui>();
         break;
     case 4:
-        tsl::changeTo<CheatEntryGui>();
+        if (g_ce.keypadReturn == 1) tsl::changeTo<ListGui>();
+        else tsl::changeTo<CheatEntryGui>();
+        break;
+    case 5:
+        if (g_ce.keypadReturn == 1) tsl::changeTo<ListGui>();
+        else tsl::changeTo<CheatEntryGui>();
         break;
     default:
         tsl::changeTo<CeGui>();
@@ -4492,7 +5071,48 @@ static void ceKeypadActivate(int id) {
             g_ce.message = msg;
             logLine("slot: set group %s = %s", nm.c_str(), ceShort(val, ktype).c_str());
         }
-        tsl::changeTo<CheatEntryGui>();
+        if (g_ce.keypadReturn == 1) tsl::changeTo<ListGui>();
+        else tsl::changeTo<CheatEntryGui>();
+        return;
+    }
+    if (g_ce.keypadTarget == 5) {
+        // v3: edit a TalNX2 .tnx value (helper updates caves / freeze / once)
+        int ei = g_ce.cheatEntry;
+        if (ei < 0 || ei >= e.count || ei >= (int)e.names.size() ||
+            (!g_ce.cheatName.empty() && e.names[ei] != g_ce.cheatName)) {
+            ei = -1;
+            for (int k = 0; k < e.count && k < (int)e.names.size(); k++) {
+                if (e.names[k] == g_ce.cheatName) {
+                    ei = k;
+                    break;
+                }
+            }
+        }
+        char msg[192];
+        if (ei < 0) {
+            g_ce.message = L("该金手指项已不存在");
+            if (g_ce.keypadReturn == 1) tsl::changeTo<ListGui>();
+            else tsl::changeTo<CheatEntryGui>();
+            return;
+        }
+        g_ce.cheatEntry = ei;
+        const int err = e.tnxValSet(ei, g_ce.cheatValIdx, val);
+        if (err != 0) {
+            snprintf(msg, sizeof(msg), L("设置失败：%s"), sfTnxErrText(err));
+            logLine("tnx: val set failed entry=%d(%s) vi=%d type=%d bits=%016llx err=%d(%s)",
+                    ei, e.names[ei].c_str(), g_ce.cheatValIdx, ktype,
+                    (unsigned long long)val, err, sfTnxErrName(err));
+            std::string dg;
+            if (e.tnxDiag(ei, dg))
+                logLine("tnxdiag[%d] %s", ei, dg.c_str());
+        } else {
+            snprintf(msg, sizeof(msg), L("已设置数值 = %s"), ceShort(val, ktype).c_str());
+            logLine("tnx: val set entry=%d vi=%d = %s", ei, g_ce.cheatValIdx,
+                    ceShort(val, ktype).c_str());
+        }
+        g_ce.message = msg;
+        if (g_ce.keypadReturn == 1) tsl::changeTo<ListGui>();
+        else tsl::changeTo<CheatEntryGui>();
         return;
     }
 }
@@ -4614,186 +5234,1105 @@ public:
     }
 };
 
+// ---------------------------------------------------------------------------
+// TalNX2-style popup panel (v1.5.1): floating rounded glass panel with a
+// separate header bar, scrollable tabs, switch cards and inline value fields.
+// Drawn directly with Renderer so colours/geometry follow TalNX2's theme.h.
+// ---------------------------------------------------------------------------
 class ListGui : public tsl::Gui {
 public:
+    struct DefVal {
+        std::string name, presets;
+        int type = 0;
+        u64 defBits = 0;
+    };
+    struct ValView {
+        std::string name, shown;
+        int ct = 0, valIdx = 0;
+        u64 bits = 0;
+    };
+    struct RowView {
+        int entry = -1, kind = -1;
+        bool tnx = false, enabled = false, loaded = false;
+        bool ceValue = false, metaValid = false;
+        int ceType = 0;
+        u64 ceBits = 0;
+        std::string name, group, note, sub;
+        bool error = false;
+        std::vector<DefVal> defs;
+        std::vector<ValView> vals;
+    };
+    struct Tab {
+        int kind = 0; // 0 group, 1 tools, 2 settings
+        std::string title;
+    };
+    struct Hit {
+        int kind = 0; // 1 card, 2 value field, 3 tab, 4 close, 5 tool, 6 setting
+        int a = 0, b = 0;
+        s32 x = 0, y = 0, w = 0, h = 0;
+    };
+
     tsl::elm::Element* createUI() override;
+    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
+                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override;
+    void drawPanel(tsl::gfx::Renderer* r);
+
+private:
+    void refreshView();
+    void rebuildTabs();
+    void restoreTab(int oldKind, const std::string& oldTitle);
+    void fillRow(RowView& rv);
+    void ensureTabLoaded();
+    void selectTab(int idx);
+    void moveSelection(int dir);
+    void ensureSelectedVisible();
+    void toggleRow(int rowIdx);
+    void openValueEditor(int rowIdx, int valIdx);
+    void toolAction(int id);
+    void settingAction(int id);
+    void activateHit(const Hit& h);
+    int pageCount() const;
+    s32 itemHeight(int item) const;
+    const RowView* selectedRow() const;
+
+    std::vector<Tab> m_tabs;
+    std::vector<RowView> m_rows;
+    std::vector<int> m_view;
+    std::vector<Hit> m_hits;
+    std::vector<s32> m_itemY, m_itemH;
+    int m_tab = 0, m_selected = 0;
+    int m_downHitKind = 0, m_downHitA = 0, m_downHitB = 0;
+    float m_scroll = 0, m_scrollTarget = 0, m_contentH = 0;
+    float m_tabScroll = 0, m_tabScrollTarget = 0, m_tabTotalW = 0;
+    bool m_touchDown = false, m_dragging = false, m_tabDragging = false;
+    s32 m_downX = 0, m_downY = 0, m_lastX = 0, m_lastY = 0;
+    float m_dragStartScroll = 0, m_tabDragStartScroll = 0;
+    u64 m_msgUntil = 0;
+    std::string m_msg;
 };
 
-class StatusGui : public tsl::Gui {
+class TnxPanelElement : public tsl::elm::Element {
 public:
-    tsl::elm::Element* createUI() override {
+    explicit TnxPanelElement(ListGui* owner) : m_owner(owner) {}
+    void layout(u16 parentX, u16 parentY, u16 parentWidth, u16 parentHeight) override {
+        this->setBoundaries(parentX, parentY, parentWidth, parentHeight);
+    }
+    tsl::elm::Element* requestFocus(tsl::elm::Element*, tsl::FocusDirection) override { return nullptr; }
+    void draw(tsl::gfx::Renderer* r) override {
+        if (m_owner)
+            m_owner->drawPanel(r);
+    }
+private:
+    ListGui* m_owner = nullptr;
+};
+
+class StatusGui : public TnxListGui {
+protected:
+    void build() override {
         Engine& e = Engine::get();
-        auto* frame = new tsl::elm::OverlayFrame(L("写入状态"), L("每项实时结果"));
-        auto* list = new tsl::elm::List();
-
+        setTitle(L("写入状态"));
+        setSubtitle(L("每项实时结果"));
         char head[128];
-        snprintf(head, sizeof(head), L("基准 %016llx · 项数 %d"), (unsigned long long)e.mainBase,
-                 e.count);
-        list->addItem(new tsl::elm::ListItem(head));
+        snprintf(head, sizeof(head), L("基准 %016llx · 项数 %d"), (unsigned long long)e.mainBase, e.count);
+        addRow(head, std::string(), std::string(), -1, false, true, false);
         e.dumpEntries();
-
         for (int i = 0; i < e.count; i++) {
             Engine::EntryStatus s = e.status(i);
             char line[512];
-            if (!s.ok) {
-                snprintf(line, sizeof(line), L("%s — 读取失败"), e.names[i].c_str());
-            } else if (!s.supported()) {
-                snprintf(line, sizeof(line), L("%s — 不支持（含条件/循环代码）"), e.names[i].c_str());
-            } else if (s.codeApplied()) {
-                snprintf(line, sizeof(line), L("%s — 代码补丁已写入"), e.names[i].c_str());
-            } else if (s.writes > 0 && s.fails == 0) {
-                snprintf(line, sizeof(line), L("%s — 写入 %llu 次 · 目标 %llx · 值 %llx"),
-                         e.names[i].c_str(), (unsigned long long)s.writes,
-                         (unsigned long long)s.addr, (unsigned long long)s.val);
-            } else if (s.fails > 0) {
-                snprintf(line, sizeof(line), L("%s — 失败 %llu 次（地址未解析/不可写）· 末次 %llx"),
-                         e.names[i].c_str(), (unsigned long long)s.fails,
-                         (unsigned long long)s.addr);
-            } else {
-                snprintf(line, sizeof(line), L("%s — 未开启"), e.names[i].c_str());
+            bool bad = false;
+            const std::string name = i < (int)e.names.size() ? e.names[i] : std::string();
+            if (i < (int)e.kinds.size() && e.kinds[i] == 2) {
+                int vc = 0, ac = 0, ec = 0;
+                bool applied = false;
+                u64 la = 0;
+                u32 okN = 0, failN = 0;
+                if (e.tnxInfo(i, vc, ac, applied, ec, la, okN, failN)) {
+                    if (applied)
+                        snprintf(line, sizeof(line), L("TNX 已应用（%d 条动作）· 地址 %llx"), ac,
+                                 (unsigned long long)la);
+                    else if (ec) {
+                        snprintf(line, sizeof(line), L("TNX 失败：%s"), sfTnxErrText(ec));
+                        bad = true;
+                    } else
+                        snprintf(line, sizeof(line), "%s", L("TNX 未开启"));
+                    addRow(name, line, std::string(), -1, bad, true, false);
+                    continue;
+                }
             }
-            list->addItem(new tsl::elm::ListItem(line));
+            if (!s.ok) {
+                snprintf(line, sizeof(line), "%s", L("读取失败"));
+                bad = true;
+            } else if (!s.supported()) {
+                snprintf(line, sizeof(line), "%s", L("不支持（含条件/循环代码）"));
+                bad = true;
+            } else if (s.codeApplied()) {
+                snprintf(line, sizeof(line), "%s", L("代码补丁已写入"));
+            } else if (s.writes > 0 && s.fails == 0) {
+                snprintf(line, sizeof(line), L("写入 %llu 次 · 目标 %llx · 值 %llx"),
+                         (unsigned long long)s.writes, (unsigned long long)s.addr,
+                         (unsigned long long)s.val);
+            } else if (s.fails > 0) {
+                snprintf(line, sizeof(line), L("失败 %llu 次（地址未解析/不可写）· 末次 %llx"),
+                         (unsigned long long)s.fails, (unsigned long long)s.addr);
+                bad = true;
+            } else {
+                snprintf(line, sizeof(line), "%s", L("未开启"));
+            }
+            addRow(name, line, std::string(), -1, bad, true, false);
         }
         if (e.count == 0)
-            list->addItem(new tsl::elm::ListItem(L("没有金手指项目")));
-
-        auto* back = new tsl::elm::ListItem(L("返回"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                tsl::changeTo<ListGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(back);
-
-        frame->setContent(list);
-        return frame;
+            addRow(L("没有金手指项目"), std::string(), std::string(), -1, false, true, false);
     }
+
+    void onAction(int) override {}
+
+    void onBack() override { tsl::changeTo<ListGui>(); }
 };
+static u64 sfUiMs() {
+    static const u64 f = armGetSystemTickFreq();
+    static const u64 t0 = armGetSystemTick();
+    return f ? ((armGetSystemTick() - t0) * 1000ull) / f : 0;
+}
+static u64 g_tnxPanelTid = 0;
+static int g_tnxPanelSpecial = 0; // 0 group, -1 tools, -2 settings
+static std::string g_tnxPanelGroup;
 
 tsl::elm::Element* ListGui::createUI() {
     Engine& e = Engine::get();
     e.loadCheats();
+    m_msg.clear();
+    m_msgUntil = 0;
+    if (!g_ce.message.empty()) {
+        m_msg = g_ce.message;
+        m_msgUntil = sfUiMs() + 5000;
+    }
+    m_tab = 0;
+    m_selected = 0;
+    m_scroll = m_scrollTarget = 0;
+    m_tabScroll = m_tabScrollTarget = 0;
+    refreshView();
+    return new TnxPanelElement(this);
+}
 
-    auto* frame = new tsl::elm::OverlayFrame(L("NX2-Cheat 金手指"), std::string("v" APP_VERSION) + " · " + L("独立 Overlay · 借壳通用"));
-    auto* list = new tsl::elm::List();
-
-    // CE entry sits right below the frame title/subtitle text.
-    auto* ceTop = new tsl::elm::ListItem(L("CE 内存工具（扫描 / 监视 / 锁定）"));
-    ceTop->setClickListener([](u64 keys) {
-        if (keys & HidNpadButton_A) {
-            tsl::changeTo<CeGui>();
-            return true;
+void ListGui::rebuildTabs() {
+    m_tabs.clear();
+    for (const RowView& rv : m_rows) {
+        bool seen = false;
+        for (const Tab& t : m_tabs) {
+            if (t.kind == 0 && t.title == rv.group) {
+                seen = true;
+                break;
+            }
         }
-        return false;
-    });
-    list->addItem(ceTop);
+        if (!seen) {
+            Tab t;
+            t.kind = 0;
+            t.title = rv.group.empty() ? L("其他") : rv.group;
+            m_tabs.push_back(t);
+        }
+    }
+    if (m_tabs.empty()) {
+        Tab t;
+        t.kind = 0;
+        t.title = L("金手指");
+        m_tabs.push_back(t);
+    }
+    Tab tools;
+    tools.kind = 1;
+    tools.title = L("工具");
+    m_tabs.push_back(tools);
+    Tab settings;
+    settings.kind = 2;
+    settings.title = L("设置");
+    m_tabs.push_back(settings);
+}
 
-    char line[192];
+void ListGui::refreshView() {
+    Engine& e = Engine::get();
+    int oldKind = -1;
+    std::string oldTitle;
+    if (m_tab >= 0 && m_tab < (int)m_tabs.size()) {
+        oldKind = m_tabs[m_tab].kind;
+        oldTitle = m_tabs[m_tab].title;
+    }
 
+    m_rows.clear();
+    std::vector<SfSlot> slots;
+    bool slotsLoaded = false;
+    for (int i = 0; i < e.count && i < (int)e.names.size(); i++) {
+        RowView rv;
+        rv.entry = i;
+        rv.kind = i < (int)e.kinds.size() ? (int)e.kinds[i] : -1;
+        rv.name = e.names[i];
+        rv.enabled = i < (int)e.enabled.size() && e.enabled[i] != 0;
+        if (rv.kind == 2) {
+            rv.tnx = true;
+            if (i < (int)e.tnxMeta.size() && e.tnxMeta[i].valid) {
+                const TnxMeta& tm = e.tnxMeta[i];
+                rv.metaValid = true;
+                rv.group = tm.group;
+                rv.note = tm.note;
+                for (const TnxValueMeta& vm : tm.values) {
+                    DefVal d;
+                    d.name = vm.name;
+                    d.type = vm.type;
+                    d.defBits = vm.defBits;
+                    d.presets = vm.presets;
+                    rv.defs.push_back(d);
+                }
+            }
+        } else if (rv.kind == 1) {
+            if (!slotsLoaded) {
+                sfLoadAllSlots(e.contentTid, slots);
+                slotsLoaded = true;
+            }
+            size_t si = 0;
+            int bi = -1;
+            if (sfFindInSlots(slots, rv.name, si, bi) && !slots[si].blocks[bi].g.rows.empty()) {
+                const SfGroup& grp = slots[si].blocks[bi].g;
+                rv.group = grp.name;
+                rv.ceValue = true;
+                rv.ceType = grp.rows.front().type;
+                rv.ceBits = grp.rows.front().value;
+            }
+        } else if (rv.kind == 0) {
+            if (!slotsLoaded) {
+                sfLoadAllSlots(e.contentTid, slots);
+                slotsLoaded = true;
+            }
+            size_t si = 0;
+            int bi = -1;
+            if (sfFindInSlots(slots, rv.name, si, bi))
+                rv.group = slots[si].blocks[bi].g.name;
+        }
+        if (rv.group.empty())
+            rv.group = L("其他");
+        m_rows.push_back(std::move(rv));
+    }
+    rebuildTabs();
+
+    u64 curTid = e.contentTid ? e.contentTid : e.tid;
+    bool sameGame = (g_tnxPanelTid == curTid && curTid != 0);
+    int pick = -1;
+    if (oldKind >= 0) {
+        if (oldKind == 1) {
+            for (int t = 0; t < (int)m_tabs.size(); t++)
+                if (m_tabs[t].kind == 1) { pick = t; break; }
+        } else if (oldKind == 2) {
+            for (int t = 0; t < (int)m_tabs.size(); t++)
+                if (m_tabs[t].kind == 2) { pick = t; break; }
+        } else {
+            for (int t = 0; t < (int)m_tabs.size(); t++)
+                if (m_tabs[t].kind == 0 && m_tabs[t].title == oldTitle) { pick = t; break; }
+        }
+    }
+    if (pick < 0 && sameGame) {
+        if (g_tnxPanelSpecial == -1) {
+            for (int t = 0; t < (int)m_tabs.size(); t++)
+                if (m_tabs[t].kind == 1) { pick = t; break; }
+        } else if (g_tnxPanelSpecial == -2) {
+            for (int t = 0; t < (int)m_tabs.size(); t++)
+                if (m_tabs[t].kind == 2) { pick = t; break; }
+        } else {
+            for (int t = 0; t < (int)m_tabs.size(); t++)
+                if (m_tabs[t].kind == 0 && m_tabs[t].title == g_tnxPanelGroup) { pick = t; break; }
+        }
+    }
+    if (pick < 0)
+        pick = 0;
+    m_tab = pick;
+    m_selected = 0;
+    m_scroll = m_scrollTarget = 0;
+    m_view.clear();
+    if (m_tabs[m_tab].kind == 0) {
+        for (int i = 0; i < (int)m_rows.size(); i++) {
+            if (m_rows[i].group == m_tabs[m_tab].title)
+                m_view.push_back(i);
+        }
+    }
+    g_tnxPanelTid = curTid;
+    if (m_tabs[m_tab].kind == 0) {
+        g_tnxPanelSpecial = 0;
+        g_tnxPanelGroup = m_tabs[m_tab].title;
+    } else {
+        g_tnxPanelSpecial = m_tabs[m_tab].kind == 1 ? -1 : -2;
+        g_tnxPanelGroup.clear();
+    }
+    ensureTabLoaded();
+}
+
+void ListGui::fillRow(RowView& rv) {
+    if (rv.loaded)
+        return;
+    rv.loaded = true;
+    Engine& e = Engine::get();
+    rv.error = false;
+    if (rv.kind == 2 && rv.tnx) {
+        int vc = 0, ac = 0, ec = 0;
+        bool applied = false;
+        u64 la = 0;
+        u32 okN = 0, failN = 0;
+        const bool info = e.linkOk && e.tnxInfo(rv.entry, vc, ac, applied, ec, la, okN, failN);
+        const char* base = rv.note.empty() ? L("TalNX2 金手指") : rv.note.c_str();
+        char b[160];
+        if (info) {
+            if (ec) {
+                rv.error = true;
+                snprintf(b, sizeof(b), "%s%s", L("失败："), sfTnxErrText(ec));
+                rv.sub = b;
+            } else if (applied) {
+                snprintf(b, sizeof(b), "%s · %s %d %s", base, L("已应用"), ac, L("条动作"));
+                rv.sub = b;
+            } else {
+                rv.sub = base;
+            }
+        } else {
+            rv.sub = base;
+        }
+        rv.vals.clear();
+        if (rv.metaValid) {
+            for (int vi = 0; vi < (int)rv.defs.size(); vi++) {
+                const DefVal& d = rv.defs[vi];
+                int vt = d.type;
+                u64 vb = d.defBits;
+                if (!(info && vi < vc && e.tnxValGet(rv.entry, vi, vt, vb))) {
+                    vt = d.type;
+                    vb = d.defBits;
+                }
+                ValView vv;
+                vv.name = d.name;
+                vv.ct = sfTnxCeType(vt);
+                vv.bits = vb;
+                vv.valIdx = vi;
+                vv.shown = ceShort(vb, vv.ct);
+                rv.vals.push_back(std::move(vv));
+            }
+        }
+        return;
+    }
+    if (rv.kind == 1) {
+        rv.sub = rv.ceValue ? L("CE 金手指 · 可改值") : L("CE 金手指");
+        rv.vals.clear();
+        if (rv.ceValue) {
+            ValView vv;
+            vv.name = L("锁定值");
+            vv.ct = rv.ceType;
+            vv.bits = rv.ceBits;
+            vv.valIdx = -1;
+            vv.shown = ceShort(rv.ceBits, rv.ceType);
+            rv.vals.push_back(std::move(vv));
+        }
+        return;
+    }
+    rv.vals.clear();
+    if (rv.kind == 0)
+        rv.sub = L("原生代码金手指");
+    else if (rv.kind == -1)
+        rv.sub = L("空金手指");
+    else
+        rv.sub = "";
+}
+
+void ListGui::ensureTabLoaded() {
+    if (m_tab < 0 || m_tab >= (int)m_tabs.size() || m_tabs[m_tab].kind != 0)
+        return;
+    for (int idx : m_view) {
+        if (idx >= 0 && idx < (int)m_rows.size())
+            fillRow(m_rows[idx]);
+    }
+}
+
+void ListGui::selectTab(int idx) {
+    if (m_tabs.empty())
+        return;
+    if (idx < 0)
+        idx = (int)m_tabs.size() - 1;
+    if (idx >= (int)m_tabs.size())
+        idx = 0;
+    if (idx == m_tab)
+        return;
+    m_tab = idx;
+    m_selected = 0;
+    m_scroll = m_scrollTarget = 0;
+    m_view.clear();
+    if (m_tabs[m_tab].kind == 0) {
+        for (int i = 0; i < (int)m_rows.size(); i++)
+            if (m_rows[i].group == m_tabs[m_tab].title)
+                m_view.push_back(i);
+    }
+    if (m_tabs[m_tab].kind == 0) {
+        g_tnxPanelSpecial = 0;
+        g_tnxPanelGroup = m_tabs[m_tab].title;
+    } else {
+        g_tnxPanelSpecial = m_tabs[m_tab].kind == 1 ? -1 : -2;
+        g_tnxPanelGroup.clear();
+    }
+    ensureTabLoaded();
+}
+
+int ListGui::pageCount() const {
+    if (m_tab < 0 || m_tab >= (int)m_tabs.size())
+        return 0;
+    const int kind = m_tabs[m_tab].kind;
+    if (kind == 0)
+        return m_view.empty() ? 1 : (int)m_view.size();
+    if (kind == 1)
+        return kToolCount;
+    return kSettingCount;
+}
+
+s32 ListGui::itemHeight(int item) const {
+    if (m_tab < 0 || m_tab >= (int)m_tabs.size())
+        return 58;
+    if (m_tabs[m_tab].kind != 0)
+        return 58;
+    if (m_view.empty())
+        return 72;
+    if (item < 0 || item >= (int)m_view.size())
+        return 58;
+    const RowView& rv = m_rows[m_view[item]];
+    s32 h = 10 + 24 + 10;
+    if (!rv.sub.empty())
+        h += 17;
+    if (!rv.vals.empty())
+        h += 4 + (s32)rv.vals.size() * 30;
+    return h;
+}
+
+void ListGui::ensureSelectedVisible() {
+    if (m_selected < 0 || m_selected >= (int)m_itemY.size())
+        return;
+    s32 last = m_itemY.back() + m_itemH.back();
+    s32 maxS = last - kContentBottom;
+    if (maxS < 0)
+        maxS = 0;
+    s32 top = m_itemY[m_selected];
+    s32 bottom = top + m_itemH[m_selected];
+    if (top < (s32)m_scrollTarget + kContentTop)
+        m_scrollTarget = (float)(top - kContentTop);
+    else if (bottom > (s32)m_scrollTarget + kContentBottom)
+        m_scrollTarget = (float)(bottom - kContentBottom);
+    if (m_scrollTarget < 0)
+        m_scrollTarget = 0;
+    if (m_scrollTarget > maxS)
+        m_scrollTarget = (float)maxS;
+}
+
+void ListGui::moveSelection(int dir) {
+    int n = pageCount();
+    if (n < 1)
+        return;
+    m_selected += dir;
+    if (m_selected < 0)
+        m_selected = n - 1;
+    if (m_selected >= n)
+        m_selected = 0;
+    ensureSelectedVisible();
+}
+
+void ListGui::toggleRow(int rowIdx) {
+    if (rowIdx < 0 || rowIdx >= (int)m_rows.size())
+        return;
+    RowView& rv = m_rows[rowIdx];
+    Engine& e = Engine::get();
+    const bool on = !rv.enabled;
+    e.toggle(rv.entry, on);
+    if (rv.entry < (int)e.enabled.size())
+        rv.enabled = e.enabled[rv.entry] != 0;
+    else
+        rv.enabled = on;
+    if (rv.tnx) {
+        rv.loaded = false;
+        fillRow(rv);
+    }
+}
+
+void ListGui::openValueEditor(int rowIdx, int valIdx) {
+    if (rowIdx < 0 || rowIdx >= (int)m_rows.size())
+        return;
+    RowView& rv = m_rows[rowIdx];
+    if (valIdx < 0 || valIdx >= (int)rv.vals.size())
+        return;
+    const ValView& vv = rv.vals[valIdx];
+    g_ce.keypadReturn = 1;
+    if (rv.tnx) {
+        g_ce.cheatEntry = rv.entry;
+        g_ce.cheatName = rv.name;
+        g_ce.cheatValIdx = vv.valIdx;
+        g_ce.keypadTarget = 5;
+        g_ce.keypadType = vv.ct;
+        g_ce.input = ceInputText(vv.bits, vv.ct);
+        g_ce.keypadTitle = std::string(L("设置数值")) + " · " + vv.name;
+    } else if (rv.kind == 1) {
+        g_ce.cheatName = rv.name;
+        g_ce.keypadTarget = 4;
+        g_ce.keypadType = rv.ceType;
+        g_ce.input = ceInputText(rv.ceBits, rv.ceType);
+        g_ce.keypadTitle = std::string(L("设置数值")) + " · " + rv.name;
+    } else {
+        return;
+    }
+    g_ce.message.clear();
+    g_ce.kpRow = 0;
+    g_ce.kpCol = 0;
+    tsl::changeTo<KeypadGui>();
+}
+
+void ListGui::toolAction(int id) {
+    g_ce.keypadReturn = 0;
+    switch (id) {
+    case 0:
+        tsl::changeTo<CeGui>();
+        break;
+    case 1:
+        g_ce.message.clear();
+        tsl::changeTo<CheatPickGui>();
+        break;
+    case 2:
+        tsl::changeTo<StatusGui>();
+        break;
+    case 3:
+        Engine::get().loadCheats(true);
+        g_ce.message = L("已重新读取金手指文件");
+        m_msg = g_ce.message;
+        m_msgUntil = sfUiMs() + 4000;
+        refreshView();
+        break;
+    default:
+        break;
+    }
+}
+
+void ListGui::settingAction(int id) {
+    if (id == 0) {
+        nx2i18n::g_lang = nx2i18n::g_lang == nx2i18n::LangEn ? nx2i18n::LangZh : nx2i18n::LangEn;
+        saveLangSetting();
+        logLine("ovl: ui lang switched to %s",
+                nx2i18n::g_lang == nx2i18n::LangEn ? "en" : "zh");
+        refreshView();
+    } else if (id == 3) {
+        tsl::Overlay::get()->close();
+    }
+}
+
+void ListGui::activateHit(const Hit& h) {
+    switch (h.kind) {
+    case 1: {
+        for (int i = 0; i < (int)m_view.size(); i++) {
+            if (m_view[i] == h.a) {
+                m_selected = i;
+                break;
+            }
+        }
+        toggleRow(h.a);
+        break;
+    }
+    case 2: {
+        for (int i = 0; i < (int)m_view.size(); i++) {
+            if (m_view[i] == h.a) {
+                m_selected = i;
+                break;
+            }
+        }
+        openValueEditor(h.a, h.b);
+        break;
+    }
+    case 3:
+        selectTab(h.a);
+        break;
+    case 4:
+        tsl::Overlay::get()->close();
+        break;
+    case 5:
+        m_selected = h.a;
+        toolAction(h.a);
+        break;
+    case 6:
+        m_selected = h.a;
+        settingAction(h.a);
+        break;
+    default:
+        break;
+    }
+}
+
+void ListGui::drawPanel(tsl::gfx::Renderer* r) {
+    using FC = tsl::FullColor;
+    const FC panelCol(15, 18, 27, 226);
+    const FC edgeCol(255, 255, 255, 60);
+    const FC cardCol(255, 255, 255, 18);
+    const FC chosenCol(58, 122, 246, 92);
+    const FC heldCol(58, 122, 246, 150);
+    const FC accent(96, 158, 255, 255);
+    const FC dim(200, 208, 224, 205);
+    const FC text(255, 255, 255, 255);
+    const FC good(98, 220, 140, 255);
+    const FC bad(255, 138, 120, 255);
+    const FC lineCol(255, 255, 255, 30);
+    const FC fieldCol(0, 0, 0, 110);
+
+    if (m_tab < 0 || m_tab >= (int)m_tabs.size())
+        return;
+    m_hits.clear();
+    // The panel element replaces OverlayFrame, so it owns the transparent clear:
+    // everything outside the rounded panel shows the game underneath.
+    r->clearScreen();
+
+    // ---- separate title bar (TalNX2 BarHeight / PanelRadius) ----
+    r->drawRoundedRect(kPanelX, kBarY, kPanelW, kBarH, 16, edgeCol);
+    r->drawGradientRect(kPanelX + 1, kBarY + 1, kPanelW - 2, kBarH - 2, 15,
+                        FC(30, 72, 140, 248), FC(18, 42, 86, 248));
+    r->drawString("NX2-Cheat", false, kCX, r->getVerticalCenterBaseline(kBarY, kBarH, 21), 21, text);
+    char ver[32];
+    snprintf(ver, sizeof(ver), "v%s", APP_VERSION);
+    {
+        const s32 vw = r->getTextDimensions(ver, false, 11).first;
+        r->drawString(ver, false, kPanelX + kPanelW - 12 - 54 - 10 - vw,
+                      r->getVerticalCenterBaseline(kBarY, kBarH, 11), 11, FC(255, 255, 255, 190));
+    }
+    const s32 closeX = kPanelX + kPanelW - 12 - 54;
+    const s32 closeY = kBarY + (kBarH - 26) / 2;
+    r->drawRoundedRect(closeX, closeY, 54, 26, 13, FC(255, 255, 255, 42));
+    {
+        std::string cl = std::string("B  ") + L("关闭");
+        const s32 tw = r->getTextDimensions(cl, false, 12).first;
+        r->drawString(cl, false, closeX + (54 - tw) / 2,
+                      r->getVerticalCenterBaseline(closeY, 26, 12), 12, text);
+    }
+    m_hits.push_back({4, 0, 0, closeX, closeY, 54, 26});
+
+    // ---- main glass panel ----
+    r->drawRoundedRect(kPanelX, kPanelY, kPanelW, kPanelH, 18, edgeCol);
+    r->drawRoundedRect(kPanelX + 1, kPanelY + 1, kPanelW - 2, kPanelH - 2, 17, panelCol);
+
+    Engine& e = Engine::get();
     int onCount = 0;
     for (u8 v : e.enabled)
         onCount += v ? 1 : 0;
-    if (e.count > 0) {
-        snprintf(line, sizeof(line), L("金手指 %d 项 · 已开启 %d 项"), e.count, onCount);
-        list->addItem(new tsl::elm::CategoryHeader(line));
-    }
 
-    for (int i = 0; i < e.count; i++) {
-        auto* row = new tsl::elm::ToggleListItem(e.names[i], e.enabled[i] != 0, L("开"), L("关"));
-        row->setStateChangedListener([i](bool on) { Engine::get().toggle(i, on); });
-        list->addItem(row);
+    // ---- info / status ----
+    r->drawCircle(kCX + 6, 88, 4, true, e.linkOk ? good : bad);
+    {
+        char l1[128];
+        if (e.linkOk)
+            snprintf(l1, sizeof(l1), "%s · v%u", L("内存助手已连接"), e.helperVersion);
+        else
+            snprintf(l1, sizeof(l1), "%s · 0x%x", L("内存助手未连接"), e.lastError);
+        r->drawString(l1, false, kCX + 16, r->getVerticalCenterBaseline(77, 22, 14), 14,
+                      e.linkOk ? good : bad);
+        char tid[64];
+        if (e.contentTid)
+            snprintf(tid, sizeof(tid), "%016llx", (unsigned long long)e.contentTid);
+        else
+            snprintf(tid, sizeof(tid), "%s", L("未识别内容"));
+        const s32 tw = r->getTextDimensions(tid, false, 11).first;
+        r->drawString(tid, false, kCX + kCW - tw, r->getVerticalCenterBaseline(77, 22, 11), 11,
+                      FC(255, 255, 255, 150));
     }
+    {
+        const bool showMsg = !m_msg.empty() && (m_msgUntil == 0 || sfUiMs() < m_msgUntil);
+        if (showMsg) {
+            std::string m = ceFitText(r, m_msg, 12, kCW);
+            r->drawString(m, false, kCX, r->getVerticalCenterBaseline(99, 19, 12), 12, accent);
+        } else {
+            char l2[128];
+            snprintf(l2, sizeof(l2), L("金手指 %d 项 · 已开启 %d 项"), e.count, onCount);
+            r->drawString(l2, false, kCX, r->getVerticalCenterBaseline(99, 19, 12), 12, dim);
+            if (!e.sourceLabel.empty()) {
+                const std::string src = ceFitText(r, e.sourceLabel, 11, 170);
+                const s32 tw = r->getTextDimensions(src, false, 11).first;
+                r->drawString(src, false, kCX + kCW - tw, r->getVerticalCenterBaseline(99, 19, 11),
+                              11, FC(255, 255, 255, 150));
+            }
+        }
+    }
+    r->drawRect(kCX, 124, kCW, 1, lineCol);
 
-    if (e.count > 0) {
-        auto* st = new tsl::elm::ListItem(L("查看写入状态"));
-        st->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                tsl::changeTo<StatusGui>();
+    // ---- scrollable tab pills ----
+    {
+        struct TInfo { s32 x = 0, w = 0; };
+        std::vector<TInfo> infos(m_tabs.size());
+        s32 acc = 0;
+        s32 selX = 0, selW = 0;
+        for (int i = 0; i < (int)m_tabs.size(); i++) {
+            const s32 tw = r->getTextDimensions(m_tabs[i].title, false, 13).first + 22;
+            infos[i].x = acc;
+            infos[i].w = tw;
+            if (i == m_tab) {
+                selX = acc;
+                selW = tw;
+            }
+            acc += tw + 6;
+        }
+        m_tabTotalW = (float)(acc > 6 ? acc - 6 : acc);
+        const float maxT = m_tabTotalW > (float)kCW ? m_tabTotalW - (float)kCW : 0.f;
+        if (!m_tabDragging) {
+            if (selX - 8 < (s32)m_tabScrollTarget)
+                m_tabScrollTarget = (float)std::max(0, selX - 8);
+            else if (selX + selW + 8 > (s32)m_tabScrollTarget + kCW)
+                m_tabScrollTarget = (float)(selX + selW + 8 - kCW);
+            if (m_tabScrollTarget < 0)
+                m_tabScrollTarget = 0;
+            if (m_tabScrollTarget > maxT)
+                m_tabScrollTarget = maxT;
+        }
+        m_tabScroll += (m_tabScrollTarget - m_tabScroll) * 0.35f;
+        if (m_tabScroll < 0)
+            m_tabScroll = 0;
+        if (m_tabScroll > maxT)
+            m_tabScroll = maxT;
+
+        r->enableScissoring(kCX, kTabY, kCW, kTabH);
+        for (int i = 0; i < (int)m_tabs.size(); i++) {
+            const s32 tx = kCX + infos[i].x - (s32)m_tabScroll;
+            const s32 tw = infos[i].w;
+            if (tx + tw < kCX || tx > kCX + kCW)
+                continue;
+            const bool sel = (i == m_tab);
+            r->drawRoundedRect(tx, kTabY, tw, kTabH, 14,
+                               sel ? FC(58, 122, 246, 235) : FC(255, 255, 255, 22));
+            r->drawString(m_tabs[i].title, false, tx + 11,
+                          r->getVerticalCenterBaseline(kTabY, kTabH, 13), 13,
+                          sel ? text : dim);
+            s32 hx0 = std::max(tx, kCX);
+            s32 hx1 = std::min(tx + tw, kCX + kCW);
+            if (hx1 > hx0)
+                m_hits.push_back({3, i, 0, hx0, kTabY, hx1 - hx0, kTabH});
+        }
+        r->disableScissoring();
+    }
+    r->drawRect(kCX, 164, kCW, 1, lineCol);
+
+    // ---- content layout ----
+    const int n = pageCount();
+    if (m_selected >= n)
+        m_selected = n > 0 ? n - 1 : 0;
+    if (m_selected < 0)
+        m_selected = 0;
+
+    m_itemY.assign(n, 0);
+    m_itemH.assign(n, 0);
+    s32 totalH = 0;
+    for (int i = 0; i < n; i++) {
+        m_itemH[i] = itemHeight(i);
+        m_itemY[i] = kContentTop + totalH;
+        totalH += m_itemH[i] + (i + 1 < n ? kCardGap : 0);
+    }
+    m_contentH = (float)totalH;
+    s32 maxS = totalH - kContentH;
+    if (maxS < 0)
+        maxS = 0;
+    if (m_scrollTarget < 0)
+        m_scrollTarget = 0;
+    if (m_scrollTarget > maxS)
+        m_scrollTarget = (float)maxS;
+    if (!m_dragging) {
+        const float d = m_scrollTarget - m_scroll;
+        if (d > 0.3f || d < -0.3f)
+            m_scroll += d * 0.35f;
+        else
+            m_scroll = m_scrollTarget;
+    }
+    if (m_scroll < 0)
+        m_scroll = 0;
+    if (m_scroll > maxS)
+        m_scroll = (float)maxS;
+
+    auto addVisibleHit = [&](Hit h) {
+        s32 y0 = std::max(h.y, kContentTop);
+        s32 y1 = std::min(h.y + h.h, kContentBottom);
+        if (y1 - y0 < 1)
+            return;
+        h.y = y0;
+        h.h = y1 - y0;
+        m_hits.push_back(h);
+    };
+
+    r->enableScissoring(kCX, kContentTop, kCW, kContentH);
+    const bool emptyGroup = (m_tabs[m_tab].kind == 0 && m_view.empty());
+    for (int item = 0; item < n; item++) {
+        const s32 y = (s32)(m_itemY[item] - m_scroll);
+        const s32 h = m_itemH[item];
+        if (y + h < kContentTop - 2 || y > kContentBottom + 2)
+            continue;
+        const bool active = (item == m_selected);
+        if (m_tabs[m_tab].kind == 0) {
+            if (emptyGroup) {
+                r->drawRoundedRect(kCX, y, kCW, h, 10, cardCol);
+                const char* t = L("没有金手指项目");
+                const char* s = L("将 .tnx / .sfce / .txt 放入 sdmc:/switch/sfcheat/cheats/<内容TID>/");
+                r->drawString(t, false, kCX + 12, r->getVerticalCenterBaseline(y + 8, 24, 16),
+                              16, text);
+                std::string sub = ceFitText(r, s, 12, kCW - 24);
+                r->drawString(sub, false, kCX + 12, r->getVerticalCenterBaseline(y + 34, 20, 12),
+                              12, dim);
+                continue;
+            }
+            const int rowIdx = m_view[item];
+            RowView& rv = m_rows[rowIdx];
+            const bool pressed = (m_downHitKind == 1 && m_downHitA == rowIdx) ||
+                                 (m_downHitKind == 2 && m_downHitA == rowIdx);
+            if (active)
+                r->drawRoundedRect(kCX - 1, y - 1, kCW + 2, h + 2, 11, FC(96, 158, 255, 190));
+            r->drawRoundedRect(kCX, y, kCW, h, 10,
+                               active ? chosenCol : (pressed ? heldCol : cardCol));
+            addVisibleHit({1, rowIdx, 0, kCX, y, kCW, h});
+
+            s32 ty = y + 10;
+            std::string title = ceFitText(r, rv.name, 16, kCW - 12 - 12 - 50);
+            r->drawString(title, false, kCX + 12, r->getVerticalCenterBaseline(ty, 24, 16),
+                          16, text);
+            const s32 swX = kCX + kCW - 12 - 42;
+            const s32 swY = ty + (24 - 22) / 2;
+            r->drawRoundedRect(swX, swY, 42, 22, 11,
+                               rv.enabled ? accent : FC(255, 255, 255, 46));
+            r->drawCircle(rv.enabled ? swX + 42 - 11 : swX + 11, swY + 11, 8, true, text);
+
+            s32 cy = ty + 24;
+            if (!rv.sub.empty()) {
+                std::string sub = ceFitText(r, rv.sub, 12, kCW - 24);
+                r->drawString(sub, false, kCX + 12, r->getVerticalCenterBaseline(cy, 17, 12),
+                              12, rv.error ? bad : dim);
+                cy += 17;
+            }
+            if (!rv.vals.empty()) {
+                cy += 4;
+                for (int vi = 0; vi < (int)rv.vals.size(); vi++) {
+                    const ValView& vv = rv.vals[vi];
+                    const s32 ry = cy + vi * 30;
+                    const s32 fx = kCX + kCW - 12 - 112;
+                    const s32 fy = ry;
+                    const s32 fw = 112, fh = 26;
+                    std::string lbl = ceFitText(r, vv.name, 13, fw - 30);
+                    r->drawString(lbl, false, kCX + 12,
+                                  r->getVerticalCenterBaseline(ry, 26, 13), 13, dim);
+                    r->drawRoundedRect(fx, fy, fw, fh, 7, fieldCol);
+                    std::string shown = ceFitText(r, vv.shown, 14, fw - 22);
+                    const s32 tw = r->getTextDimensions(shown, false, 14).first;
+                    r->drawString(shown, false, fx + fw - 10 - tw,
+                                  r->getVerticalCenterBaseline(fy, fh, 14), 14, text);
+                    addVisibleHit({2, rowIdx, vi, fx, fy, fw, fh});
+                }
+            }
+        } else if (m_tabs[m_tab].kind == 1) {
+            const char* titles[kToolCount] = {
+                L("CE 内存工具"), L("调整金手指数值"), L("写入状态"), L("重新读取金手指文件")};
+            const char* subs[kToolCount] = {
+                L("扫描 / 监视 / 锁定 / 指针扫描"), L("修改 CE / TNX 金手指数值与名称"),
+                L("查看每项金手指实时写入结果"), L("重新载入当前目录金手指")};
+            std::string sub4 = subs[3];
+            if (!e.sourceLabel.empty())
+                sub4 += " · " + e.sourceLabel;
+            if (active)
+                r->drawRoundedRect(kCX - 1, y - 1, kCW + 2, h + 2, 11, FC(96, 158, 255, 190));
+            r->drawRoundedRect(kCX, y, kCW, h, 10, active ? chosenCol : cardCol);
+            addVisibleHit({5, item, 0, kCX, y, kCW, h});
+            r->drawString(titles[item], false, kCX + 12,
+                          r->getVerticalCenterBaseline(y + 8, 24, 16), 16, text);
+            std::string sub = ceFitText(r, item == 3 ? sub4 : subs[item], 12, kCW - 24 - 16);
+            r->drawString(sub, false, kCX + 12, r->getVerticalCenterBaseline(y + 32, 18, 12),
+                          12, dim);
+            const char* chev = ">";
+            const s32 cw = r->getTextDimensions(chev, false, 18).first;
+            r->drawString(chev, false, kCX + kCW - 12 - cw,
+                          r->getVerticalCenterBaseline(y, h, 18), 18, accent);
+        } else {
+            char up[64];
+            snprintf(up, sizeof(up), "NX2-Cheat v%s", APP_VERSION);
+            std::string title;
+            if (item == 0) title = L("语言");
+            else if (item == 1) title = up;
+            else if (item == 2) title = L("致谢");
+            else title = L("关闭弹出层");
+            const char* subs[kSettingCount] = {
+                L("界面语言，切换后立即生效"), L("独立 Overlay · 通用金手指 / TalNX2 .tnx"),
+                "libultrahand · nx-ovlloader · kaiHEN · libnx · libounce · Atmosphère",
+                L("按 B 或点右上角关闭")};
+            if (active)
+                r->drawRoundedRect(kCX - 1, y - 1, kCW + 2, h + 2, 11, FC(96, 158, 255, 190));
+            r->drawRoundedRect(kCX, y, kCW, h, 10, active ? chosenCol : cardCol);
+            if (item == 0 || item == 3)
+                addVisibleHit({6, item, 0, kCX, y, kCW, h});
+            const s32 maxTW = kCW - 24 - (item == 0 ? 76 : 0);
+            r->drawString(ceFitText(r, title, 16, maxTW), false, kCX + 12,
+                          r->getVerticalCenterBaseline(y + 8, 24, 16), 16, text);
+            std::string sub = ceFitText(r, subs[item], 12, maxTW);
+            r->drawString(sub, false, kCX + 12, r->getVerticalCenterBaseline(y + 32, 18, 12),
+                          12, dim);
+            if (item == 0) {
+                const char* lab = nx2i18n::langLabel(nx2i18n::g_lang);
+                const s32 lw = r->getTextDimensions(lab, false, 13).first;
+                const s32 pw = lw + 24;
+                const s32 px = kCX + kCW - 12 - pw;
+                const s32 py = y + (h - 26) / 2;
+                r->drawRoundedRect(px, py, pw, 26, 13, FC(255, 255, 255, 28));
+                r->drawString(lab, false, px + 12, r->getVerticalCenterBaseline(py, 26, 13),
+                              13, text);
+            }
+        }
+    }
+    r->disableScissoring();
+
+    // ---- footer hints ----
+    r->drawRect(kCX, 666, kCW, 1, lineCol);
+    {
+        const std::string left = std::string("[A] ") + L("选择") + "  [B] " + L("关闭") +
+                                 "  [X] " + L("刷新");
+        r->drawString(left, false, kCX, r->getVerticalCenterBaseline(668, 42, 12), 12, dim);
+        const std::string right = std::string("L/R ") + L("标签");
+        const s32 tw = r->getTextDimensions(right, false, 12).first;
+        r->drawString(right, false, kCX + kCW - tw, r->getVerticalCenterBaseline(668, 42, 12),
+                      12, dim);
+    }
+}
+
+bool ListGui::handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
+                          HidAnalogStickState analogStickL, HidAnalogStickState analogStickR) {
+    (void)keysHeld;
+    (void)analogStickL;
+    (void)analogStickR;
+
+    auto hitTest = [&](s32 x, s32 y, Hit& out) -> bool {
+        for (int i = (int)m_hits.size() - 1; i >= 0; i--) {
+            const Hit& h = m_hits[i];
+            if (x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h) {
+                out = h;
                 return true;
             }
-            return false;
-        });
-        list->addItem(st);
+        }
+        return false;
+    };
 
-        auto* adjust = new tsl::elm::ListItem(L("调整金手指数值（改值 / 重命名 / 删除）"));
-        adjust->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.message.clear();
-                tsl::changeTo<CheatPickGui>();
-                return true;
+    if (keysDown & HidNpadButton_B) {
+        tsl::Overlay::get()->close();
+        return true;
+    }
+    if (keysDown & HidNpadButton_X) {
+        toolAction(3);
+        return true;
+    }
+    if (keysDown & HidNpadButton_L) {
+        selectTab(m_tab - 1);
+        return true;
+    }
+    if (keysDown & HidNpadButton_R) {
+        selectTab(m_tab + 1);
+        return true;
+    }
+    if (keysDown & HidNpadButton_Up) {
+        moveSelection(-1);
+        return true;
+    }
+    if (keysDown & HidNpadButton_Down) {
+        moveSelection(1);
+        return true;
+    }
+    if (keysDown & HidNpadButton_A) {
+        const int tk = (m_tab >= 0 && m_tab < (int)m_tabs.size()) ? m_tabs[m_tab].kind : 0;
+        if (tk == 0) {
+            const RowView* rv = selectedRow();
+            if (rv) {
+                for (int i = 0; i < (int)m_view.size(); i++) {
+                    if (m_view[i] == rv->entry) {
+                        toggleRow(m_view[i]);
+                        break;
+                    }
+                }
             }
-            return false;
-        });
-        list->addItem(adjust);
+        } else if (tk == 1) {
+            toolAction(m_selected);
+        } else {
+            settingAction(m_selected);
+        }
+        return true;
     }
 
-    auto* reload = new tsl::elm::ListItem(L("重新读取金手指文件"));
-    reload->setClickListener([](u64 keys) {
-        if (keys & HidNpadButton_A) {
-            Engine::get().loadCheats(true);
-            tsl::changeTo<ListGui>();
-            return true;
+    // Right-aligned layer: raw touch is in 1280x720 screen space; subtract the
+    // layer edge so hit-testing stays in this 448x720 frame's local coordinates.
+    const s32 localTouchX = (s32)touchPos.x - (s32)ult::layerEdge;
+    const s32 localTouchY = (s32)touchPos.y;
+    const bool touching = (touchPos.x != 0 || touchPos.y != 0) &&
+                          localTouchX >= 0 && localTouchX < 448;
+    if (!touching) {
+        if (m_touchDown) {
+            const bool dragged = m_dragging || m_tabDragging;
+            const s32 tx = m_downX, ty = m_downY;
+            m_touchDown = false;
+            m_dragging = false;
+            m_tabDragging = false;
+            m_downHitKind = 0;
+            if (!dragged) {
+                Hit h;
+                if (hitTest(tx, ty, h))
+                    activateHit(h);
+            }
         }
         return false;
-    });
-    list->addItem(reload);
+    }
 
-    auto* settings = new tsl::elm::ListItem(L("设置"));
-    settings->setValue(nx2i18n::langLabel(nx2i18n::g_lang));
-    settings->setClickListener([](u64 keys) {
-        if (keys & HidNpadButton_A) {
-            openSettingsGui();
-            return true;
+    const s32 tx = localTouchX, ty = localTouchY;
+    if (!m_touchDown) {
+        m_touchDown = true;
+        m_dragging = false;
+        m_tabDragging = false;
+        m_downX = m_lastX = tx;
+        m_downY = m_lastY = ty;
+        m_downHitKind = 0;
+        m_downHitA = m_downHitB = 0;
+        Hit h;
+        if (hitTest(tx, ty, h)) {
+            m_downHitKind = h.kind;
+            m_downHitA = h.a;
+            m_downHitB = h.b;
         }
-        return false;
-    });
-    list->addItem(settings);
-
-    // Status block sits at the very bottom, below all actions.
-    list->addItem(new tsl::elm::CategoryHeader(L("运行状态")));
-    if (e.tid)
-        snprintf(line, sizeof(line), L("宿主: %016llx"), (unsigned long long)e.tid);
-    else
-        snprintf(line, sizeof(line), L("宿主: 未识别"));
-    list->addItem(new tsl::elm::ListItem(line));
-
-    if (e.contentFound)
-        snprintf(line, sizeof(line), L("内容: %016llx"), (unsigned long long)e.contentTid);
-    else
-        snprintf(line, sizeof(line), L("内容: 未识别（按宿主 %016llx）"),
-                 (unsigned long long)e.contentTid);
-    list->addItem(new tsl::elm::ListItem(line));
-
-    if (e.linkOk) {
-        snprintf(line, sizeof(line), L("内存助手: 已连接 · v%u · 心跳 %u"), e.helperVersion,
-                 e.heartbeat);
+        if (ty >= kTabY && ty <= kTabY + kTabH)
+            m_tabDragStartScroll = m_tabScrollTarget;
+        else
+            m_dragStartScroll = m_scrollTarget;
     } else {
-        snprintf(line, sizeof(line), L("内存助手: 未连接 0x%x"), e.lastError);
+        const s32 dx = tx - m_downX;
+        const s32 dy = ty - m_downY;
+        m_lastX = tx;
+        m_lastY = ty;
+        if (m_downY >= kTabY && m_downY <= kTabY + kTabH) {
+            if (!m_tabDragging && (dx > 8 || dx < -8))
+                m_tabDragging = true;
+            if (m_tabDragging) {
+                const float maxT = m_tabTotalW > (float)kCW ? m_tabTotalW - (float)kCW : 0.f;
+                m_tabScrollTarget = m_tabDragStartScroll - (float)dx;
+                if (m_tabScrollTarget < 0)
+                    m_tabScrollTarget = 0;
+                if (m_tabScrollTarget > maxT)
+                    m_tabScrollTarget = maxT;
+                m_tabScroll = m_tabScrollTarget;
+                m_downHitKind = 0;
+            }
+        } else if (m_downY >= kContentTop && m_downY <= kContentBottom) {
+            if (!m_dragging && (dy > 10 || dy < -10 || dx > 12 || dx < -12))
+                m_dragging = true;
+            if (m_dragging) {
+                float maxS = m_contentH - (float)kContentH;
+                if (maxS < 0)
+                    maxS = 0;
+                m_scrollTarget = m_dragStartScroll - (float)dy;
+                if (m_scrollTarget < 0)
+                    m_scrollTarget = 0;
+                if (m_scrollTarget > maxS)
+                    m_scrollTarget = maxS;
+                m_scroll = m_scrollTarget;
+                m_downHitKind = 0;
+            }
+        }
     }
-    list->addItem(new tsl::elm::ListItem(line));
+    return false;
+}
 
-    if (e.mainBase) {
-        snprintf(line, sizeof(line), L("基准 %016llx · 堆 %016llx"), (unsigned long long)e.mainBase,
-                 (unsigned long long)e.heapBase);
-        list->addItem(new tsl::elm::ListItem(line));
-    } else if (e.linkOk) {
-        list->addItem(new tsl::elm::ListItem(L("基准: 未定位（主模块基址为 0，写入不会生效）")));
-    }
-
-    if (!e.sourceLabel.empty()) {
-        snprintf(line, sizeof(line), L("来源: %s"), e.sourceLabel.c_str());
-        list->addItem(new tsl::elm::ListItem(line));
-    }
-
-    if (!e.note.empty()) {
-        snprintf(line, sizeof(line), "%s", e.note.c_str());
-        list->addItem(new tsl::elm::ListItem(line));
-    }
-
-    frame->setContent(list);
-    return frame;
+const ListGui::RowView* ListGui::selectedRow() const {
+    if (m_tab < 0 || m_tab >= (int)m_tabs.size() || m_tabs[m_tab].kind != 0)
+        return nullptr;
+    if (m_selected < 0 || m_selected >= (int)m_view.size())
+        return nullptr;
+    return &m_rows[m_view[m_selected]];
 }
 
 // ---------------------------------------------------------------------------
@@ -4905,152 +6444,117 @@ static bool ceAddPtrWatch(Engine& e, int chainIdx, bool lock, int& slotOut, bool
     return true;
 }
 
-class CePtrGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
+class CePtrGui : public TnxListGui {
+protected:
+    void build() override {
         Engine& e = Engine::get();
-        auto* frame = new tsl::elm::OverlayFrame(L("指针扫描"), L("CE 值 → 多级指针链"));
-        auto* list = new tsl::elm::List();
+        setTitle(L("指针扫描"));
+        setSubtitle(g_ce.message.empty() ? std::string(L("CE 值 → 多级指针链")) : g_ce.message);
         char line[160];
-        if (!g_ce.message.empty())
-            list->addItem(new tsl::elm::ListItem(g_ce.message));
-        list->addItem(new tsl::elm::CategoryHeader(L("目标与扫描参数")));
-
-        if (g_ce.ptrTarget)
+        if (g_ce.ptrTarget) {
             snprintf(line, sizeof(line), L("目标地址 %016llx · 值类型 %s"), (unsigned long long)g_ce.ptrTarget,
                      ceTypeName(g_ce.ptrType).c_str());
-        else
-            snprintf(line, sizeof(line), L("目标地址: 未选择"));
-        list->addItem(new tsl::elm::ListItem(line));
-
-        // A target captured in an earlier launch is a stale absolute address:
-        // the scan would run for minutes and always find nothing, so say it now.
-        if (g_ce.ptrTarget) {
-            u64 tv = 0;
+            addRow(L("目标地址"), line, std::string(), -1, false, true, false);
+u64 tv = 0;
             const bool readable = e.ceReady() &&
                                   e.memReadCe(g_ce.ptrTarget, ceWidthForType(g_ce.ptrType), tv);
             if (readable)
-                snprintf(line, sizeof(line), L("目标当前值 %s（可读，可扫描）"),
-                         ceShort(tv, g_ce.ptrType).c_str());
+                snprintf(line, sizeof(line), L("可读，可扫描"));
             else
                 snprintf(line, sizeof(line), L("目标地址当前不可读：游戏可能已重启，需重新搜索地址"));
-            auto* trow = new CeRow(L("目标状态"), line, readable ? L("正常") : L("失效"));
-            trow->setBroken(!readable);
-            list->addItem(trow);
+            addRow(L("目标状态"), line, readable ? std::string(L("正常")) : std::string(L("失效")),
+                   -1, !readable, true, false);
+        } else {
+            addRow(L("目标地址"), L("未选择"), std::string(), -1, false, true, false);
         }
+        addRow(L("从扫描结果选择目标…"), std::string(), std::string(), 0);
+        addRow(L("从监视项选择目标…"), std::string(), std::string(), 1);
+        snprintf(line, sizeof(line), L("%d 层"), g_ce.ptrDepth);
+        addRow(L("最大深度"), L("点按切换 1-5"), line, 2);
+        snprintf(line, sizeof(line), "+0x%X", (unsigned)g_ce.ptrMaxOff);
+        addRow(L("最大偏移"), L("点按切换"), line, 3);
+        addRow(L("开始指针扫描"), g_ce.ptrTarget ? L("执行") : L("先选目标"), std::string(), 4);
+        Engine::PtrStatus ps;
+        if (e.ceReady())
+            ps = e.ptrQuery();
+        if (ps.chains > 0) {
+            snprintf(line, sizeof(line), L("%d 条"), ps.chains);
+            addRow(L("查看上次指针链结果"), std::string(), line, 5);
+        }
+    }
 
-        auto* pickScan = new tsl::elm::ListItem(L("从扫描结果选择目标…"));
-        pickScan->setClickListener([](u64 keys) {
-            if (!(keys & HidNpadButton_A))
-                return false;
-            Engine& e = Engine::get();
+    void onAction(int id) override {
+        Engine& e = Engine::get();
+        if (id == 0) {
             if (!e.ceReady()) {
                 g_ce.message = L("内存助手未连接");
                 tsl::changeTo<CePtrGui>();
-                return true;
+                return;
             }
             if (e.scanCount() == 0) {
                 g_ce.message = L("还没有扫描结果（先做一次数值扫描）");
                 tsl::changeTo<CePtrGui>();
-                return true;
+                return;
             }
             g_ce.ptrPickWatch = false;
             g_ce.ptrPickPage = 0;
             g_ce.message.clear();
             tsl::changeTo<CePtrPickGui>();
-            return true;
-        });
-        list->addItem(pickScan);
-
-        auto* pickWatch = new tsl::elm::ListItem(L("从监视项选择目标…"));
-        pickWatch->setClickListener([](u64 keys) {
-            if (!(keys & HidNpadButton_A))
-                return false;
-            Engine& e = Engine::get();
+        } else if (id == 1) {
             if (!e.ceReady()) {
                 g_ce.message = L("内存助手未连接");
                 tsl::changeTo<CePtrGui>();
-                return true;
+                return;
             }
             if (e.watchCount() == 0) {
                 g_ce.message = L("还没有监视项");
                 tsl::changeTo<CePtrGui>();
-                return true;
+                return;
             }
             g_ce.ptrPickWatch = true;
             g_ce.ptrPickPage = 0;
             g_ce.message.clear();
             tsl::changeTo<CePtrPickGui>();
-            return true;
-        });
-        list->addItem(pickWatch);
-
-        snprintf(line, sizeof(line), L("最大深度: %d 层（点按切换 1-5）"), g_ce.ptrDepth);
-        auto* depthRow = new tsl::elm::ListItem(line);
-        depthRow->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.ptrDepth = (g_ce.ptrDepth % 5) + 1;
-                g_ce.message.clear();
-                tsl::changeTo<CePtrGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(depthRow);
-
-        static const u32 kOffsets[] = {0x100, 0x400, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000};
-        constexpr int kOffsetCount = (int)(sizeof(kOffsets) / sizeof(kOffsets[0]));
-        snprintf(line, sizeof(line), L("最大偏移: +0x%X（点按切换）"), (unsigned)g_ce.ptrMaxOff);
-        auto* offRow = new tsl::elm::ListItem(line);
-        offRow->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                static const u32 offs[] = {0x100, 0x400, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000};
-                int cur = 4;
-                for (int i = 0; i < (int)(sizeof(offs) / sizeof(offs[0])); i++) {
-                    if (offs[i] == g_ce.ptrMaxOff) {
-                        cur = i;
-                        break;
-                    }
+        } else if (id == 2) {
+            g_ce.ptrDepth = (g_ce.ptrDepth % 5) + 1;
+            g_ce.message.clear();
+            tsl::changeTo<CePtrGui>();
+        } else if (id == 3) {
+            static const u32 offs[] = {0x100, 0x400, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000};
+            int cur = 4;
+            for (int i = 0; i < (int)(sizeof(offs) / sizeof(offs[0])); i++) {
+                if (offs[i] == g_ce.ptrMaxOff) {
+                    cur = i;
+                    break;
                 }
-                g_ce.ptrMaxOff = offs[(cur + 1) % (int)(sizeof(offs) / sizeof(offs[0]))];
-                g_ce.message.clear();
-                tsl::changeTo<CePtrGui>();
-                return true;
             }
-            return false;
-        });
-        list->addItem(offRow);
-        (void)kOffsetCount;
-
-        auto* start = new tsl::elm::ListItem(L("开始指针扫描"));
-        start->setValue(g_ce.ptrTarget ? L("执行") : L("先选目标"));
-        start->setClickListener([](u64 keys) {
-            if (!(keys & HidNpadButton_A))
-                return false;
-            Engine& e = Engine::get();
+            g_ce.ptrMaxOff = offs[(cur + 1) % (int)(sizeof(offs) / sizeof(offs[0]))];
+            g_ce.message.clear();
+            tsl::changeTo<CePtrGui>();
+        } else if (id == 4) {
             if (!e.ceReady()) {
                 g_ce.message = L("内存助手未连接");
                 tsl::changeTo<CePtrGui>();
-                return true;
+                return;
             }
             if (!g_ce.ptrTarget) {
                 g_ce.message = L("请先选择扫描结果或监视项作为目标地址");
                 tsl::changeTo<CePtrGui>();
-                return true;
+                return;
             }
             {
                 u64 tv = 0;
                 if (!e.memReadCe(g_ce.ptrTarget, ceWidthForType(g_ce.ptrType), tv)) {
                     g_ce.message = L("目标地址当前不可读（游戏可能已重启），请重新搜索地址后再扫描");
                     tsl::changeTo<CePtrGui>();
-                    return true;
+                    return;
                 }
             }
             g_ce.message.clear();
             if (!e.ptrStart(g_ce.ptrTarget, g_ce.ptrDepth, g_ce.ptrMaxOff)) {
                 g_ce.message = L("指针扫描启动失败（目标地址无效或内存助手未就绪）");
                 tsl::changeTo<CePtrGui>();
-                return true;
+                return;
             }
             g_ce.ptrChainIdx = -1;
             g_ce.ptrPage = 0;
@@ -5060,63 +6564,34 @@ public:
                     (unsigned long long)g_ce.ptrTarget, g_ce.ptrType, g_ce.ptrDepth,
                     (unsigned)g_ce.ptrMaxOff);
             tsl::changeTo<CePtrBusyGui>();
-            return true;
-        });
-        list->addItem(start);
-
-        Engine::PtrStatus ps;
-        if (e.ceReady())
-            ps = e.ptrQuery();
-        if (ps.chains > 0) {
-            snprintf(line, sizeof(line), L("查看上次指针链结果（%d 条）"), ps.chains);
-            auto* view = new tsl::elm::ListItem(line);
-            view->setClickListener([](u64 keys) {
-                if (keys & HidNpadButton_A) {
-                    g_ce.ptrPage = 0;
-                    g_ce.message.clear();
-                    tsl::changeTo<CePtrResultsGui>();
-                    return true;
-                }
-                return false;
-            });
-            list->addItem(view);
+        } else if (id == 5) {
+            g_ce.ptrPage = 0;
+            g_ce.message.clear();
+            tsl::changeTo<CePtrResultsGui>();
         }
-
-        auto* back = new tsl::elm::ListItem(L("返回 CE 工具"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.message.clear();
-                tsl::changeTo<CeGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(back);
-        frame->setContent(list);
-        return frame;
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld; (void)touchPos; (void)analogStickL; (void)analogStickR;
-        if (keysDown & HidNpadButton_B) {
-            g_ce.message.clear();
-            tsl::changeTo<CeGui>();
-            return true;
-        }
-        return false;
+    void onBack() override {
+        g_ce.message.clear();
+        tsl::changeTo<CeGui>();
     }
 };
 
-class CePtrPickGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
+class CePtrPickGui : public TnxListGui {
+    struct Pick {
+        u64 addr;
+        int type;
+    };
+    std::vector<Pick> m_picks;
+
+protected:
+    void build() override {
         Engine& e = Engine::get();
         constexpr int kPerPage = 6;
-        auto* frame = new tsl::elm::OverlayFrame(L("选择指针目标"), g_ce.ptrPickWatch ? L("来自监视项") : L("来自扫描结果"));
-        auto* list = new tsl::elm::List();
-        if (!g_ce.message.empty())
-            list->addItem(new tsl::elm::ListItem(g_ce.message));
+        m_picks.clear();
+        setTitle(L("选择指针目标"));
+        setSubtitle(g_ce.message.empty() ? std::string(g_ce.ptrPickWatch ? L("来自监视项") : L("来自扫描结果"))
+                                         : g_ce.message);
         if (!g_ce.ptrPickWatch) {
             const u32 total = e.ceReady() ? e.scanCount() : 0;
             const u32 pages = total == 0 ? 1 : (total + kPerPage - 1) / kPerPage;
@@ -5126,9 +6601,9 @@ public:
                 g_ce.ptrPickPage = 0;
             char line[128];
             snprintf(line, sizeof(line), L("第 %d / %u 页（点按设为指针目标）"), g_ce.ptrPickPage + 1, pages);
-            list->addItem(new tsl::elm::CategoryHeader(line));
+            setSubtitle(line);
             if (total == 0)
-                list->addItem(new tsl::elm::ListItem(L("没有扫描结果")));
+                addRow(L("没有扫描结果"), std::string(), std::string(), -1, false, true, false);
             const u32 first = (u32)g_ce.ptrPickPage * kPerPage;
             for (u32 k = 0; k < kPerPage && first + k < total; k++) {
                 const u32 idx = first + k;
@@ -5138,46 +6613,14 @@ public:
                 char title[96], subline[64];
                 snprintf(title, sizeof(title), L("#%u  值 %s"), idx, ceShort(cur, ceType().typeId).c_str());
                 snprintf(subline, sizeof(subline), "%016llx", (unsigned long long)addr);
-                auto* row = new CeRow(title, subline);
-                const u64 a = addr;
-                const int t = ceType().typeId;
-                row->setClickListener([a, t](u64 keys) {
-                    if (keys & HidNpadButton_A) {
-                        g_ce.ptrTarget = a;
-                        g_ce.ptrType = t;
-                        g_ce.ptrChainIdx = -1;
-                        g_ce.message.clear();
-                        tsl::changeTo<CePtrGui>();
-                        return true;
-                    }
-                    return false;
-                });
-                list->addItem(row);
+                Pick p{addr, ceType().typeId};
+                m_picks.push_back(p);
+                addRow(title, subline, std::string(), (int)m_picks.size() - 1);
             }
-            if (g_ce.ptrPickPage > 0) {
-                auto* prev = new tsl::elm::ListItem(L("‹ 上一页"));
-                prev->setClickListener([](u64 keys) {
-                    if (keys & HidNpadButton_A) {
-                        g_ce.ptrPickPage--;
-                        tsl::changeTo<CePtrPickGui>();
-                        return true;
-                    }
-                    return false;
-                });
-                list->addItem(prev);
-            }
-            if (g_ce.ptrPickPage + 1 < (int)pages) {
-                auto* next = new tsl::elm::ListItem(L("下一页 ›"));
-                next->setClickListener([](u64 keys) {
-                    if (keys & HidNpadButton_A) {
-                        g_ce.ptrPickPage++;
-                        tsl::changeTo<CePtrPickGui>();
-                        return true;
-                    }
-                    return false;
-                });
-                list->addItem(next);
-            }
+            if (g_ce.ptrPickPage > 0)
+                addRow(L("‹ 上一页"), std::string(), std::string(), 90);
+            if (g_ce.ptrPickPage + 1 < (int)pages)
+                addRow(L("下一页 ›"), std::string(), std::string(), 91);
         } else {
             struct Entry { int idx; u64 addr; int type; std::string name; };
             std::vector<Entry> ents;
@@ -5202,97 +6645,68 @@ public:
                 g_ce.ptrPickPage = 0;
             char line[128];
             snprintf(line, sizeof(line), L("第 %d / %d 页（点按设为指针目标）"), g_ce.ptrPickPage + 1, pages);
-            list->addItem(new tsl::elm::CategoryHeader(line));
+            setSubtitle(line);
             if (total == 0)
-                list->addItem(new tsl::elm::ListItem(L("没有可用监视项")));
+                addRow(L("没有可用监视项"), std::string(), std::string(), -1, false, true, false);
             const int first = g_ce.ptrPickPage * kPerPage;
             for (int k = 0; k < kPerPage && first + k < total; k++) {
                 const Entry& ent = ents[(size_t)(first + k)];
-                char title[96], subline[96];
-                snprintf(title, sizeof(title), "%s", ent.name.c_str());
+                char subline[96];
                 snprintf(subline, sizeof(subline), "%016llx · %s", (unsigned long long)ent.addr,
                          ceTypeName(ent.type).c_str());
-                auto* row = new CeRow(title, subline);
-                const u64 a = ent.addr;
-                const int t = ent.type;
-                row->setClickListener([a, t](u64 keys) {
-                    if (keys & HidNpadButton_A) {
-                        g_ce.ptrTarget = a;
-                        g_ce.ptrType = t;
-                        g_ce.ptrChainIdx = -1;
-                        g_ce.message.clear();
-                        tsl::changeTo<CePtrGui>();
-                        return true;
-                    }
-                    return false;
-                });
-                list->addItem(row);
+                Pick p{ent.addr, ent.type};
+                m_picks.push_back(p);
+                addRow(ent.name, subline, std::string(), (int)m_picks.size() - 1);
             }
-            if (g_ce.ptrPickPage > 0) {
-                auto* prev = new tsl::elm::ListItem(L("‹ 上一页"));
-                prev->setClickListener([](u64 keys) {
-                    if (keys & HidNpadButton_A) {
-                        g_ce.ptrPickPage--;
-                        tsl::changeTo<CePtrPickGui>();
-                        return true;
-                    }
-                    return false;
-                });
-                list->addItem(prev);
-            }
-            if (g_ce.ptrPickPage + 1 < pages) {
-                auto* next = new tsl::elm::ListItem(L("下一页 ›"));
-                next->setClickListener([](u64 keys) {
-                    if (keys & HidNpadButton_A) {
-                        g_ce.ptrPickPage++;
-                        tsl::changeTo<CePtrPickGui>();
-                        return true;
-                    }
-                    return false;
-                });
-                list->addItem(next);
-            }
+            if (g_ce.ptrPickPage > 0)
+                addRow(L("‹ 上一页"), std::string(), std::string(), 90);
+            if (g_ce.ptrPickPage + 1 < pages)
+                addRow(L("下一页 ›"), std::string(), std::string(), 91);
         }
-        auto* back = new tsl::elm::ListItem(L("返回指针扫描"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                tsl::changeTo<CePtrGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(back);
-        frame->setContent(list);
-        return frame;
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld; (void)touchPos; (void)analogStickL; (void)analogStickR;
-        if (keysDown & HidNpadButton_B) {
+    void onAction(int id) override {
+        if (id == 90) {
+            g_ce.ptrPickPage--;
+            tsl::changeTo<CePtrPickGui>();
+            return;
+        }
+        if (id == 91) {
+            g_ce.ptrPickPage++;
+            tsl::changeTo<CePtrPickGui>();
+            return;
+        }
+        if (id >= 0 && id < (int)m_picks.size()) {
+            const Pick p = m_picks[(size_t)id];
+            g_ce.ptrTarget = p.addr;
+            g_ce.ptrType = p.type;
+            g_ce.ptrChainIdx = -1;
             g_ce.message.clear();
             tsl::changeTo<CePtrGui>();
-            return true;
         }
-        return false;
+    }
+
+    void onBack() override {
+        g_ce.message.clear();
+        tsl::changeTo<CePtrGui>();
     }
 };
 
-class CePtrBusyGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
-        auto* frame = new tsl::elm::OverlayFrame(L("指针扫描"), L("正在扫描，请稍候…"));
-        auto* list = new tsl::elm::List();
-        list->addItem(new tsl::elm::CategoryHeader(L("正在分析内存中的多级指针链")));
+class CePtrBusyGui : public TnxListGui {
+protected:
+    void build() override {
         char line[160];
+        setTitle(L("指针扫描"));
+        setSubtitle(L("正在扫描，请稍候…"));
         snprintf(line, sizeof(line), L("目标 %016llx · 深度 %d · 最大偏移 +0x%X"),
                  (unsigned long long)g_ce.ptrTarget, g_ce.ptrDepth, (unsigned)g_ce.ptrMaxOff);
-        list->addItem(new tsl::elm::ListItem(line));
-        list->addItem(new tsl::elm::ListItem(L("扫描完成后自动显示结果，按 B 可取消")));
-        frame->setContent(list);
-        return frame;
+        addRow(L("正在分析内存中的多级指针链"), line, std::string(), -1, false, true, false);
+        addRow(L("按 B 可取消"), std::string(), std::string(), -1, false, true, false);
     }
 
+    void onAction(int) override {}
+
+public:
     void update() override {
         if (g_ce.busyFrames < 1) {
             g_ce.busyFrames++;
@@ -5335,8 +6749,6 @@ public:
         if (st.found && st.chains > 0) {
             tsl::changeTo<CePtrResultsGui>();
         } else {
-            // st.text comes from the game module and may stay Chinese, so decide on
-            // the raw text first and then show a localized hint for both languages.
             const bool noChain = st.text.empty() || st.text.find("未找到") != std::string::npos;
             g_ce.message = st.text.empty() ? L("指针扫描结束：未找到可用指针链") : st.text;
             if (noChain)
@@ -5345,177 +6757,46 @@ public:
         }
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld; (void)touchPos; (void)analogStickL; (void)analogStickR;
-        if (keysDown & HidNpadButton_B) {
-            Engine::get().ptrStop();
-            g_ce.busyFrames = 0;
-            g_ce.busySeq = 0;
-            g_ce.message = L("已取消指针扫描");
-            tsl::changeTo<CePtrGui>();
-            return true;
-        }
-        return false;
+protected:
+    void onBack() override {
+        Engine::get().ptrStop();
+        g_ce.busyFrames = 0;
+        g_ce.busySeq = 0;
+        g_ce.message = L("已取消指针扫描");
+        tsl::changeTo<CePtrGui>();
     }
 };
 
-class CePtrResultsGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
+class CePtrResultsGui : public TnxListGui {
+    int m_pages = 1;
+
+protected:
+    void build() override {
         Engine& e = Engine::get();
         constexpr int kPerPage = 6;
         Engine::PtrStatus ps = e.ceReady() ? e.ptrQuery() : Engine::PtrStatus{};
         const int total = ps.chains;
-        const int pages = total <= 0 ? 1 : (total + kPerPage - 1) / kPerPage;
-        if (g_ce.ptrPage >= pages)
-            g_ce.ptrPage = pages - 1;
+        m_pages = total <= 0 ? 1 : (total + kPerPage - 1) / kPerPage;
+        if (g_ce.ptrPage >= m_pages)
+            g_ce.ptrPage = m_pages - 1;
         if (g_ce.ptrPage < 0)
             g_ce.ptrPage = 0;
-        char sub[128];
-        snprintf(sub, sizeof(sub), L("共 %d 条 · 目标 0x%llx（点按查看 / 加入监视）"), total,
-                 (unsigned long long)g_ce.ptrTarget);
-        auto* frame = new tsl::elm::OverlayFrame(L("指针链结果"), sub);
-        auto* list = new tsl::elm::List();
-        if (!g_ce.message.empty())
-            list->addItem(new tsl::elm::ListItem(g_ce.message));
-        if (total <= 0) {
-            list->addItem(new tsl::elm::ListItem(L("没有指针链结果（请重新扫描）")));
-        } else {
-            char line[128];
-            snprintf(line, sizeof(line), L("第 %d / %d 页（每页 %d 条）"), g_ce.ptrPage + 1, pages, kPerPage);
-            list->addItem(new tsl::elm::CategoryHeader(line));
-            const int first = g_ce.ptrPage * kPerPage;
-            for (int k = 0; k < kPerPage && first + k < total; k++) {
-                const int idx = first + k;
-                Engine::PtrChainInfo c;
-                if (!e.ptrChain(idx, c))
-                    continue;
-                char title[128], offs[192];
-                snprintf(title, sizeof(title), L("[%d] 锚点 +0x%llx · 深度 %d"), idx,
-                         (unsigned long long)c.anchor_off, c.n);
-                int pos = 0;
-                for (int j = 0; j < c.n && j < 5; j++) {
-                    const int w = snprintf(offs + pos, sizeof(offs) - (size_t)pos, j ? " → +0x%X" : "+0x%X",
-                                           (unsigned)c.offs[j]);
-                    if (w < 0)
-                        break;
-                    pos += w;
-                    if (pos >= (int)sizeof(offs) - 16)
-                        break;
-                }
-                char subline[256];
-                snprintf(subline, sizeof(subline), "%s → %016llx", offs, (unsigned long long)c.resolved);
-                auto* row = new CeRow(title, subline);
-                const int cidx = idx;
-                row->setClickListener([cidx](u64 keys) {
-                    if (keys & HidNpadButton_A) {
-                        g_ce.ptrChainIdx = cidx;
-                        g_ce.message.clear();
-                        tsl::changeTo<CePtrDetailGui>();
-                        return true;
-                    }
-                    return false;
-                });
-                list->addItem(row);
-            }
-        }
-        if (g_ce.ptrPage > 0) {
-            auto* prev = new tsl::elm::ListItem(L("‹ 上一页"));
-            prev->setClickListener([](u64 keys) {
-                if (keys & HidNpadButton_A) {
-                    g_ce.ptrPage--;
-                    tsl::changeTo<CePtrResultsGui>();
-                    return true;
-                }
-                return false;
-            });
-            list->addItem(prev);
-        }
-        if (g_ce.ptrPage + 1 < pages) {
-            auto* next = new tsl::elm::ListItem(L("下一页 ›"));
-            next->setClickListener([](u64 keys) {
-                if (keys & HidNpadButton_A) {
-                    g_ce.ptrPage++;
-                    tsl::changeTo<CePtrResultsGui>();
-                    return true;
-                }
-                return false;
-            });
-            list->addItem(next);
-        }
-        if (total > 1) {
-            auto* all = new tsl::elm::ListItem(L("全部加入监视（不锁定）"));
-            all->setClickListener([total](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                Engine& e = Engine::get();
-                int added = 0;
-                for (int i = 0; i < total; i++) {
-                    int slot = -1;
-                    bool reused = false;
-                    if (ceAddPtrWatch(e, i, false, slot, &reused) && !reused)
-                        added++;
-                }
-                char msg[128];
-                snprintf(msg, sizeof(msg), L("已加入 %d 项指针监视（未锁定）"), added);
-                g_ce.message = msg;
-                tsl::changeTo<CePtrResultsGui>();
-                return true;
-            });
-            list->addItem(all);
-        }
-        auto* back = new tsl::elm::ListItem(L("返回指针扫描"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.message.clear();
-                tsl::changeTo<CePtrGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(back);
-        frame->setContent(list);
-        return frame;
-    }
-
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld; (void)touchPos; (void)analogStickL; (void)analogStickR;
-        if (keysDown & HidNpadButton_B) {
-            g_ce.message.clear();
-            tsl::changeTo<CePtrGui>();
-            return true;
-        }
-        return false;
-    }
-};
-
-class CePtrDetailGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
-        Engine& e = Engine::get();
-        const int idx = g_ce.ptrChainIdx;
-        Engine::PtrChainInfo c;
-        const bool ok = idx >= 0 && e.ptrChain(idx, c) && c.n >= 1;
-        char title[64];
-        snprintf(title, sizeof(title), L("指针链 #%d"), idx);
-        auto* frame = new tsl::elm::OverlayFrame(L("指针链详情"), ok ? title : L("已失效"));
-        auto* list = new tsl::elm::List();
-        if (!g_ce.message.empty())
-            list->addItem(new tsl::elm::ListItem(g_ce.message));
-        if (!ok) {
-            list->addItem(new tsl::elm::ListItem(L("该指针链已不存在，请重新扫描")));
-        } else {
-            char line[256];
-            snprintf(line, sizeof(line), L("目标地址 %016llx"), (unsigned long long)c.resolved);
-            list->addItem(new tsl::elm::ListItem(line));
-            snprintf(line, sizeof(line), L("值类型 %s"), ceTypeName(g_ce.ptrType).c_str());
-            list->addItem(new tsl::elm::ListItem(line));
-            snprintf(line, sizeof(line), L("模块锚点 +0x%llx · 深度 %d"), (unsigned long long)c.anchor_off,
-                     c.n);
-            list->addItem(new tsl::elm::ListItem(line));
-            char offs[192];
+        char sub[160];
+        snprintf(sub, sizeof(sub), L("共 %d 条 · 目标 0x%llx · 第 %d/%d 页"), total,
+                 (unsigned long long)g_ce.ptrTarget, g_ce.ptrPage + 1, m_pages);
+        setTitle(L("指针链结果"));
+        setSubtitle(g_ce.message.empty() ? std::string(sub) : g_ce.message);
+        if (total <= 0)
+            addRow(L("没有指针链结果"), L("请重新扫描"), std::string(), -1, false, true, false);
+        const int first = g_ce.ptrPage * kPerPage;
+        for (int k = 0; k < kPerPage && first + k < total; k++) {
+            const int idx = first + k;
+            Engine::PtrChainInfo c;
+            if (!e.ptrChain(idx, c))
+                continue;
+            char title[128], offs[192];
+            snprintf(title, sizeof(title), L("[%d] 锚点 +0x%llx · 深度 %d"), idx,
+                     (unsigned long long)c.anchor_off, c.n);
             int pos = 0;
             for (int j = 0; j < c.n && j < 5; j++) {
                 const int w = snprintf(offs + pos, sizeof(offs) - (size_t)pos, j ? " → +0x%X" : "+0x%X",
@@ -5526,112 +6807,180 @@ public:
                 if (pos >= (int)sizeof(offs) - 16)
                     break;
             }
-            snprintf(line, sizeof(line), L("偏移链 %s"), offs);
-            list->addItem(new tsl::elm::ListItem(line));
-            u64 cur = 0;
-            const bool rd = c.resolved && e.memReadCe(c.resolved, ceWidthForType(g_ce.ptrType), cur);
-            snprintf(line, sizeof(line), L("当前值 %s"), rd ? ceShort(cur, g_ce.ptrType).c_str() : L("读取失败"));
-            list->addItem(new tsl::elm::ListItem(line));
-
-            auto* addPlain = new tsl::elm::ListItem(L("加入监视（不锁定）"));
-            addPlain->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                Engine& e = Engine::get();
-                int slot = -1;
-                bool reused = false;
-                if (!ceAddPtrWatch(e, g_ce.ptrChainIdx, false, slot, &reused)) {
-                    g_ce.message = L("加入指针监视失败（已达上限或链已失效）");
-                    tsl::changeTo<CePtrDetailGui>();
-                    return true;
-                }
-                g_ce.detailWatch = slot;
-                g_ce.message = reused ? L("该地址已在监视中") : L("已加入指针监视（未锁定）");
-                tsl::changeTo<CeWatchDetailGui>();
-                return true;
-            });
-            list->addItem(addPlain);
-
-            auto* addLock = new tsl::elm::ListItem(L("加入监视并锁定当前值"));
-            addLock->setClickListener([](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                Engine& e = Engine::get();
-                int slot = -1;
-                bool reused = false;
-                if (!ceAddPtrWatch(e, g_ce.ptrChainIdx, true, slot, &reused)) {
-                    g_ce.message = L("加入指针监视失败（已达上限或链已失效）");
-                    tsl::changeTo<CePtrDetailGui>();
-                    return true;
-                }
-                g_ce.detailWatch = slot;
-                g_ce.message = reused ? L("该地址已在监视中，已更新锁定值")
-                                      : L("已加入指针监视并锁定当前值");
-                tsl::changeTo<CeWatchDetailGui>();
-                return true;
-            });
-            list->addItem(addLock);
-
-            auto* addCheatChain = new tsl::elm::ListItem(L("加入金手指列表…"));
-            const u64 resAddr = c.resolved;
-            addCheatChain->setClickListener([resAddr](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                g_ce.nameTarget = 2;
-                char pre[32];
-                snprintf(pre, sizeof(pre), "PTR-%08x", (unsigned)(resAddr & 0xFFFFFFFFull));
-                g_ce.nameText = pre;
-                g_ce.nameRow = 0;
-                g_ce.nameCol = 0;
-                g_ce.message.clear();
-                tsl::changeTo<NameEditorGui>();
-                return true;
-            });
-            list->addItem(addCheatChain);
+            char subline[256];
+            snprintf(subline, sizeof(subline), "%s → %016llx", offs, (unsigned long long)c.resolved);
+            addRow(title, subline, std::string(), 1000 + idx);
         }
-        auto* back = new tsl::elm::ListItem(L("返回指针链列表"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.message.clear();
-                tsl::changeTo<CePtrResultsGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(back);
-        frame->setContent(list);
-        return frame;
+        if (g_ce.ptrPage > 0)
+            addRow(L("‹ 上一页"), std::string(), std::string(), 10);
+        if (g_ce.ptrPage + 1 < m_pages)
+            addRow(L("下一页 ›"), std::string(), std::string(), 11);
+        if (total > 1)
+            addRow(L("全部加入监视"), L("不锁定"), std::string(), 12);
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld; (void)touchPos; (void)analogStickL; (void)analogStickR;
-        if (keysDown & HidNpadButton_B) {
+    void onAction(int id) override {
+        if (id >= 1000) {
+            g_ce.ptrChainIdx = id - 1000;
             g_ce.message.clear();
+            tsl::changeTo<CePtrDetailGui>();
+        } else if (id == 10) {
+            g_ce.ptrPage--;
             tsl::changeTo<CePtrResultsGui>();
-            return true;
+        } else if (id == 11) {
+            g_ce.ptrPage++;
+            tsl::changeTo<CePtrResultsGui>();
+        } else if (id == 12) {
+            Engine& e = Engine::get();
+            Engine::PtrStatus ps = e.ceReady() ? e.ptrQuery() : Engine::PtrStatus{};
+            int added = 0;
+            for (int i = 0; i < ps.chains; i++) {
+                int slot = -1;
+                bool reused = false;
+                if (ceAddPtrWatch(e, i, false, slot, &reused) && !reused)
+                    added++;
+            }
+            char msg[128];
+            snprintf(msg, sizeof(msg), L("已加入 %d 项指针监视（未锁定）"), added);
+            g_ce.message = msg;
+            tsl::changeTo<CePtrResultsGui>();
         }
-        return false;
+    }
+
+    void onBack() override {
+        g_ce.message.clear();
+        tsl::changeTo<CePtrGui>();
     }
 };
 
+class CePtrDetailGui : public TnxListGui {
+protected:
+    void build() override {
+        Engine& e = Engine::get();
+        const int idx = g_ce.ptrChainIdx;
+        Engine::PtrChainInfo c;
+        const bool ok = idx >= 0 && e.ptrChain(idx, c) && c.n >= 1;
+        char title[64];
+        snprintf(title, sizeof(title), L("指针链 #%d"), idx);
+        setTitle(L("指针链详情"));
+        setSubtitle(!g_ce.message.empty() ? g_ce.message : (ok ? std::string(title) : std::string(L("已失效"))));
+        if (!ok) {
+            addRow(L("该指针链已不存在"), L("请重新扫描"), std::string(), -1, false, true, false);
+            return;
+        }
+        char line[256];
+        snprintf(line, sizeof(line), "%016llx", (unsigned long long)c.resolved);
+        addRow(L("目标地址"), line, ceTypeName(g_ce.ptrType), -1, false, true, false);
+        snprintf(line, sizeof(line), L("锚点 +0x%llx · 深度 %d"), (unsigned long long)c.anchor_off, c.n);
+        addRow(L("模块锚点"), line, std::string(), -1, false, true, false);
+        char offs[192];
+        int pos = 0;
+        for (int j = 0; j < c.n && j < 5; j++) {
+            const int w = snprintf(offs + pos, sizeof(offs) - (size_t)pos, j ? " → +0x%X" : "+0x%X",
+                                   (unsigned)c.offs[j]);
+            if (w < 0)
+                break;
+            pos += w;
+            if (pos >= (int)sizeof(offs) - 16)
+                break;
+        }
+        addRow(L("偏移链"), offs, std::string(), -1, false, true, false);
+        u64 cur = 0;
+        const bool rd = c.resolved && e.memReadCe(c.resolved, ceWidthForType(g_ce.ptrType), cur);
+        addRow(L("当前值"), std::string(), rd ? ceShort(cur, g_ce.ptrType) : std::string(L("读取失败")),
+               -1, !rd, true, false);
+        addRow(L("加入监视（不锁定）"), std::string(), std::string(), 0);
+        addRow(L("加入监视并锁定当前值"), std::string(), std::string(), 1);
+        addRow(L("加入金手指列表…"), std::string(), std::string(), 2);
+    }
+
+    void onAction(int id) override {
+        Engine& e = Engine::get();
+        if (id == 0) {
+            int slot = -1;
+            bool reused = false;
+            if (!ceAddPtrWatch(e, g_ce.ptrChainIdx, false, slot, &reused)) {
+                g_ce.message = L("加入指针监视失败（已达上限或链已失效）");
+                tsl::changeTo<CePtrDetailGui>();
+                return;
+            }
+            g_ce.detailWatch = slot;
+            g_ce.message = reused ? L("该地址已在监视中") : L("已加入指针监视（未锁定）");
+            tsl::changeTo<CeWatchDetailGui>();
+        } else if (id == 1) {
+            int slot = -1;
+            bool reused = false;
+            if (!ceAddPtrWatch(e, g_ce.ptrChainIdx, true, slot, &reused)) {
+                g_ce.message = L("加入指针监视失败（已达上限或链已失效）");
+                tsl::changeTo<CePtrDetailGui>();
+                return;
+            }
+            g_ce.detailWatch = slot;
+            g_ce.message = reused ? L("该地址已在监视中，已更新锁定值")
+                                  : L("已加入指针监视并锁定当前值");
+            tsl::changeTo<CeWatchDetailGui>();
+        } else if (id == 2) {
+            Engine::PtrChainInfo c;
+            const int idx = g_ce.ptrChainIdx;
+            if (idx < 0 || !e.ptrChain(idx, c))
+                return;
+            g_ce.nameTarget = 2;
+            char pre[32];
+            snprintf(pre, sizeof(pre), "PTR-%08x", (unsigned)(c.resolved & 0xFFFFFFFFull));
+            g_ce.nameText = pre;
+            g_ce.nameRow = 0;
+            g_ce.nameCol = 0;
+            g_ce.message.clear();
+            tsl::changeTo<NameEditorGui>();
+        }
+    }
+
+    void onBack() override {
+        g_ce.message.clear();
+        tsl::changeTo<CePtrResultsGui>();
+    }
+};
 // ---------------------------------------------------------------------------
 // v1.4.0: CE cheat value editor.
 // Only SFCE value groups (kind 1) with an editable number are listed: native
 // code cheats and plain on/off switches (lock HP, god mode, infinite ammo ...)
 // are left out. Values are written back to the [group] inside ce-slot*.sfce.
 // ---------------------------------------------------------------------------
-class CheatPickGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
+class CheatPickGui : public TnxListGui {
+    std::vector<int> m_entries;
+
+protected:
+    void build() override {
         Engine& e = Engine::get();
-        auto* frame = new tsl::elm::OverlayFrame(L("调整金手指数值"), L("仅列出可改数值的 CE 项"));
-        auto* list = new tsl::elm::List();
+        m_entries.clear();
+        setTitle(L("调整金手指数值"));
+        setSubtitle(g_ce.message.empty() ? std::string(L("仅列出可改数值的 CE / TNX 项")) : g_ce.message);
         std::vector<SfSlot> slots;
         sfLoadAllSlots(e.contentTid, slots);
         int shown = 0;
         for (int i = 0; i < e.count && i < (int)e.names.size(); i++) {
             const int kind = i < (int)e.kinds.size() ? (int)e.kinds[i] : -1;
+            if (kind == 2) {
+                const TnxMeta* tm =
+                    (i < (int)e.tnxMeta.size() && e.tnxMeta[i].valid) ? &e.tnxMeta[i] : nullptr;
+                if (!tm || tm->values.empty())
+                    continue; // TNX cheat without adjustable values
+                char sub[224];
+                snprintf(sub, sizeof(sub), "%s", L("TNX 金手指"));
+                int vc = 0, ac = 0, ec = 0, vt = 0;
+                bool applied = false;
+                u64 la = 0, bits = 0;
+                u32 okN = 0, failN = 0;
+                if (e.tnxInfo(i, vc, ac, applied, ec, la, okN, failN) && vc > 0 &&
+                    e.tnxValGet(i, 0, vt, bits)) {
+                    snprintf(sub, sizeof(sub), L("TNX 金手指 · %s = %s"), tm->values[0].name.c_str(),
+                             ceShort(bits, sfTnxCeType(vt)).c_str());
+                }
+                m_entries.push_back(i);
+                addRow(e.names[i], sub, e.enabled[i] ? L("开") : L("关"), (int)m_entries.size() - 1);
+                shown++;
+                continue;
+            }
             if (kind != 1)
                 continue; // native code cheat: the value is baked into the code lines
             if (sfNameIsSwitchOnly(e.names[i]))
@@ -5646,62 +6995,39 @@ public:
             } else {
                 snprintf(sub, sizeof(sub), "%s", L("CE 金手指"));
             }
-            auto* row = new CeRow(e.names[i], sub, e.enabled[i] ? L("开") : L("关"));
-            const int idx = i;
-            const std::string nm = e.names[i];
-            row->setClickListener([idx, nm](u64 keys) {
-                if (!(keys & HidNpadButton_A))
-                    return false;
-                g_ce.cheatEntry = idx;
-                g_ce.cheatName = nm;
-                g_ce.message.clear();
-                tsl::changeTo<CheatEntryGui>();
-                return true;
-            });
-            list->addItem(row);
+            m_entries.push_back(i);
+            addRow(e.names[i], sub, e.enabled[i] ? L("开") : L("关"), (int)m_entries.size() - 1);
             shown++;
         }
         if (shown == 0) {
             if (e.count == 0)
-                list->addItem(new tsl::elm::ListItem(L("没有金手指项目")));
+                addRow(L("没有金手指项目"), std::string(), std::string(), -1, false, true, false);
             else
-                list->addItem(new tsl::elm::ListItem(L("没有可调整数值的 CE 金手指项")));
+                addRow(L("没有可调整数值的金手指项"), std::string(), std::string(), -1, false, true, false);
         }
-
-        auto* back = new tsl::elm::ListItem(L("返回"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.message.clear();
-                tsl::changeTo<ListGui>();
-                return true;
-            }
-            return false;
-        });
-        list->addItem(back);
-        frame->setContent(list);
-        return frame;
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld;
-        (void)touchPos;
-        (void)analogStickL;
-        (void)analogStickR;
-        if (keysDown & HidNpadButton_B) {
-            g_ce.message.clear();
-            tsl::changeTo<ListGui>();
-            return true;
-        }
-        return false;
+    void onAction(int id) override {
+        Engine& e = Engine::get();
+        if (id < 0 || id >= (int)m_entries.size())
+            return;
+        const int idx = m_entries[(size_t)id];
+        if (idx < 0 || idx >= (int)e.names.size())
+            return;
+        g_ce.cheatEntry = idx;
+        g_ce.cheatName = e.names[idx];
+        g_ce.message.clear();
+        tsl::changeTo<CheatEntryGui>();
+    }
+
+    void onBack() override {
+        g_ce.message.clear();
+        tsl::changeTo<ListGui>();
     }
 };
 
-class CheatEntryGui : public tsl::Gui {
-public:
-    tsl::elm::Element* createUI() override {
-        Engine& e = Engine::get();
-        // Locate the engine entry by group name (indices shift after a reload).
+class CheatEntryGui : public TnxListGui {
+    int resolveEntry(Engine& e) const {
         int i = -1;
         if (!g_ce.cheatName.empty()) {
             for (int k = 0; k < e.count && k < (int)e.names.size(); k++) {
@@ -5712,12 +7038,19 @@ public:
             }
         }
         if (i < 0 && g_ce.cheatEntry >= 0 && g_ce.cheatEntry < e.count &&
-            g_ce.cheatEntry < (int)e.names.size()) {
+            g_ce.cheatEntry < (int)e.names.size())
             i = g_ce.cheatEntry;
-            g_ce.cheatName = e.names[i];
-        }
+        return i;
+    }
+
+protected:
+    void build() override {
+        Engine& e = Engine::get();
+        int i = resolveEntry(e);
         const bool ok = i >= 0 && i < e.count && i < (int)e.names.size();
         const std::string ename = ok ? e.names[i] : g_ce.cheatName;
+        if (ok && g_ce.cheatName.empty())
+            g_ce.cheatName = e.names[i];
 
         std::vector<SfSlot> slots;
         size_t si = 0;
@@ -5731,183 +7064,229 @@ public:
                 grp = slots[si].blocks[bi].g;
         }
 
-        auto* frame = new tsl::elm::OverlayFrame(L("金手指项"), ok ? ename.c_str() : L("已不存在"));
-        auto* list = new tsl::elm::List();
-        if (!g_ce.message.empty())
-            list->addItem(new tsl::elm::ListItem(g_ce.message));
-
+        setTitle(L("金手指项"));
+        setSubtitle(!g_ce.message.empty() ? g_ce.message
+                                          : (ok ? ename : std::string(L("已不存在"))));
         if (!ok) {
-            list->addItem(new tsl::elm::ListItem(L("该金手指项已不存在（金手指文件可能刚被重新读取）")));
-        } else {
-            auto* sw = new tsl::elm::ToggleListItem(ename, e.enabled[i] != 0, L("开"), L("关"));
-            sw->setStateChangedListener([i](bool on) { Engine::get().toggle(i, on); });
-            list->addItem(sw);
-
-            char line[192];
-            if (found) {
-                list->addItem(new tsl::elm::CategoryHeader(L("自定义金手指（可改值）")));
-                const SfRow& r = grp.rows.front();
-                snprintf(line, sizeof(line), L("类型 %s · %s"), ceTypeName(r.type).c_str(),
-                         r.ptr ? L("多级指针链") : L("直接地址"));
-                list->addItem(new tsl::elm::ListItem(line));
-                if (r.ptr)
-                    snprintf(line, sizeof(line), L("锚点 +0x%llx · 深度 %d"),
-                             (unsigned long long)r.anchorOff, r.noffs);
-                else
-                    snprintf(line, sizeof(line), L("地址 %016llx"),
-                             (unsigned long long)(r.addr ? r.addr
-                                                         : (e.mainBase ? e.mainBase + r.anchorOff : 0)));
-                list->addItem(new tsl::elm::ListItem(line));
-                if (grp.rows.size() > 1) {
-                    snprintf(line, sizeof(line), L("包含 %d 条记录（改值时一起写入）"),
-                             (int)grp.rows.size());
-                    list->addItem(new tsl::elm::ListItem(line));
-                }
-
-                Engine::EntryStatus s = e.status(i);
-                u64 cur = 0;
-                bool rd = false;
-                if (s.ok && s.addr) {
-                    cur = s.val;
-                    rd = true;
-                } else if (!r.ptr) {
-                    const u64 at = r.addr ? r.addr : (e.mainBase ? e.mainBase + r.anchorOff : 0);
-                    if (at)
-                        rd = e.memReadCe(at, ceWidthForType(r.type), cur);
-                }
-                snprintf(line, sizeof(line), L("当前值 %s"),
-                         rd ? ceShort(cur, r.type).c_str() : L("读取失败"));
-                list->addItem(new tsl::elm::ListItem(line));
-                snprintf(line, sizeof(line), L("锁定值 %s"), ceShort(r.value, r.type).c_str());
-                list->addItem(new tsl::elm::ListItem(line));
-
-                const std::string nm = ename;
-                auto* edit = new tsl::elm::ListItem(L("设置数值并锁定…"));
-                edit->setClickListener([nm](u64 keys) {
-                    if (!(keys & HidNpadButton_A))
-                        return false;
-                    std::vector<SfSlot> sl;
-                    sfLoadAllSlots(Engine::get().contentTid, sl);
-                    size_t a = 0;
-                    int b = -1;
-                    if (!sfFindInSlots(sl, nm, a, b) || sl[a].blocks[b].g.rows.empty()) {
-                        g_ce.message = L("该金手指项已不存在");
-                        tsl::changeTo<CheatEntryGui>();
-                        return true;
-                    }
-                    const SfRow& rr = sl[a].blocks[b].g.rows.front();
-                    g_ce.cheatName = nm;
-                    g_ce.keypadTarget = 4;
-                    g_ce.keypadType = rr.type;
-                    g_ce.input = ceInputText(rr.value, rr.type);
-                    g_ce.keypadTitle = std::string(L("设置数值")) + " · " + nm;
-                    g_ce.message.clear();
-                    g_ce.kpRow = 0;
-                    g_ce.kpCol = 0;
-                    tsl::changeTo<KeypadGui>();
-                    return true;
-                });
-                list->addItem(edit);
-
-                auto* ren = new tsl::elm::ListItem(L("重命名…"));
-                ren->setClickListener([nm](u64 keys) {
-                    if (!(keys & HidNpadButton_A))
-                        return false;
-                    g_ce.cheatName = nm;
-                    g_ce.nameTarget = 3;
-                    g_ce.nameText = nm;
-                    g_ce.nameRow = 0;
-                    g_ce.nameCol = 0;
-                    g_ce.message.clear();
-                    tsl::changeTo<NameEditorGui>();
-                    return true;
-                });
-                list->addItem(ren);
-
-                auto* del = new tsl::elm::ListItem(L("删除这项金手指"));
-                del->setClickListener([nm](u64 keys) {
-                    if (!(keys & HidNpadButton_A))
-                        return false;
-                    g_ce.message.clear();
-                    std::string out;
-                    if (!ceCustomDelete(nm, out)) {
-                        if (g_ce.message.empty())
-                            g_ce.message = L("该金手指项已不存在");
-                        tsl::changeTo<CheatEntryGui>();
-                        return true;
-                    }
-                    char msg[192];
-                    snprintf(msg, sizeof(msg), L("已删除金手指「%s」"), out.c_str());
-                    g_ce.message = msg;
-                    g_ce.cheatName.clear();
-                    g_ce.cheatEntry = -1;
-                    tsl::changeTo<ListGui>(); // entry indices shifted -> rebuild the list
-                    return true;
-                });
-                list->addItem(del);
-            } else {
-                Engine::EntryStatus s = e.status(i);
-                if (s.ok && s.addr)
-                    snprintf(line, sizeof(line), L("目标地址 %016llx · 值 %s"),
-                             (unsigned long long)s.addr, ceShort(s.val, 0).c_str());
-                else
-                    snprintf(line, sizeof(line), "%s", L("该金手指没有可解析的目标地址"));
-                list->addItem(new tsl::elm::ListItem(line));
-                list->addItem(
-                    new tsl::elm::ListItem(L("代码型金手指的值写死在文件里，界面不能直接改数值")));
-
-                if (s.ok && s.addr) {
-                    std::string convName = ename + "-CE";
-                    if (convName.size() > 40)
-                        convName.resize(40);
-                    const int idx = i;
-                    auto* conv = new tsl::elm::ListItem(L("转成可调数值项…"));
-                    conv->setClickListener([convName, idx](u64 keys) {
-                        if (!(keys & HidNpadButton_A))
-                            return false;
-                        g_ce.cheatEntry = idx;
-                        g_ce.nameTarget = 4;
-                        g_ce.nameText = convName;
-                        g_ce.nameRow = 0;
-                        g_ce.nameCol = 0;
-                        g_ce.message.clear();
-                        tsl::changeTo<NameEditorGui>();
-                        return true;
-                    });
-                    list->addItem(conv);
-                }
-            }
+            addRow(L("该金手指项已不存在"), L("金手指文件可能刚被重新读取"), std::string(), -1, true, true, false);
+            return;
         }
 
-        auto* back = new tsl::elm::ListItem(L("返回金手指列表"));
-        back->setClickListener([](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                g_ce.message.clear();
-                tsl::changeTo<CheatPickGui>();
-                return true;
+        addRow(L("启用 / 关闭"), ename, e.enabled[i] ? L("开") : L("关"), 0);
+
+        const int kind = ok && i < (int)e.kinds.size() ? (int)e.kinds[i] : -1;
+        if (kind == 2) {
+            // v3: TalNX2 .tnx cheat (switch on/off + editable values)
+            char line[256];
+            int vc = 0, ac = 0, ec = 0;
+            bool applied = false;
+            u64 la = 0;
+            u32 okN = 0, failN = 0;
+            const bool hasInfo = e.tnxInfo(i, vc, ac, applied, ec, la, okN, failN);
+            if (hasInfo) {
+                if (applied)
+                    snprintf(line, sizeof(line), L("已应用（%d 条动作）"), ac);
+                else if (ec)
+                    snprintf(line, sizeof(line), L("应用失败 · %s"), sfTnxErrText(ec));
+                else
+                    snprintf(line, sizeof(line), "%s", L("未开启"));
+                addRow(L("状态"), line, std::string(), -1, ec != 0, true, false);
+                if (applied || ec)
+                    snprintf(line, sizeof(line), L("动作成功 %u / 失败 %u"), okN, failN);
+                else
+                    snprintf(line, sizeof(line), L("动作数 %d · 可调数值 %d"), ac, vc);
+                addRow(L("动作"), line, std::string(), -1, false, true, false);
             }
-            return false;
-        });
-        list->addItem(back);
-        frame->setContent(list);
-        return frame;
+            const TnxMeta* tm =
+                (i < (int)e.tnxMeta.size() && e.tnxMeta[i].valid) ? &e.tnxMeta[i] : nullptr;
+            if (tm) {
+                if (!tm->group.empty())
+                    addRow(L("分类"), tm->group, std::string(), -1, false, true, false);
+                if (!tm->note.empty())
+                    addRow(L("说明"), tm->note, std::string(), -1, false, true, false);
+                const int vals = (hasInfo && vc > 0 && vc < (int)tm->values.size())
+                                     ? vc
+                                     : (int)tm->values.size();
+                if (vals == 0)
+                    addRow(L("可调数值"), L("此项没有可调数值"), std::string(), -1, false, true, false);
+                for (int vi = 0; vi < vals && vi < (int)tm->values.size(); vi++) {
+                    const TnxValueMeta& vm = tm->values[vi];
+                    int vt = vm.type;
+                    u64 bits = vm.defBits;
+                    if (!(hasInfo && vi < vc && e.tnxValGet(i, vi, vt, bits))) {
+                        vt = vm.type;
+                        bits = vm.defBits;
+                    }
+                    const int ct = sfTnxCeType(vt);
+                    addRow(vm.name, vm.presets.empty() ? std::string(L("点按设置数值"))
+                                                       : (std::string(L("可选值: ")) + vm.presets),
+                           ceShort(bits, ct), 100 + vi);
+                }
+            } else {
+                addRow(L("缺少该 TNX 项的数值信息"), L("请重新载入金手指"), std::string(), -1, true, true, false);
+            }
+            return;
+        }
+
+        auto* sw_dummy = (void*)0;
+        (void)sw_dummy;
+
+        if (found) {
+            const SfRow& r = grp.rows.front();
+            char line[192];
+            snprintf(line, sizeof(line), L("类型 %s · %s"), ceTypeName(r.type).c_str(),
+                     r.ptr ? L("多级指针链") : L("直接地址"));
+            addRow(L("自定义金手指"), line, std::string(), -1, false, true, false);
+            if (r.ptr)
+                snprintf(line, sizeof(line), L("锚点 +0x%llx · 深度 %d"), (unsigned long long)r.anchorOff,
+                         r.noffs);
+            else
+                snprintf(line, sizeof(line), L("地址 %016llx"),
+                         (unsigned long long)(r.addr ? r.addr : (e.mainBase ? e.mainBase + r.anchorOff : 0)));
+            addRow(L("目标"), line, std::string(), -1, false, true, false);
+            if (grp.rows.size() > 1) {
+                snprintf(line, sizeof(line), L("包含 %d 条记录（改值时一起写入）"), (int)grp.rows.size());
+                addRow(L("记录"), line, std::string(), -1, false, true, false);
+            }
+
+            Engine::EntryStatus s = e.status(i);
+            u64 cur = 0;
+            bool rd = false;
+            if (s.ok && s.addr) {
+                cur = s.val;
+                rd = true;
+            } else if (!r.ptr) {
+                const u64 at = r.addr ? r.addr : (e.mainBase ? e.mainBase + r.anchorOff : 0);
+                if (at)
+                    rd = e.memReadCe(at, ceWidthForType(r.type), cur);
+            }
+            addRow(L("当前值"), std::string(), rd ? ceShort(cur, r.type) : std::string(L("读取失败")),
+                   -1, !rd, true, false);
+            addRow(L("锁定值"), L("点按修改并锁定"), ceShort(r.value, r.type), 1);
+            addRow(L("重命名…"), std::string(), std::string(), 2);
+            addRow(L("删除这项金手指"), std::string(), L("删除"), 3, true);
+        } else {
+            char line[192];
+            Engine::EntryStatus s = e.status(i);
+            if (s.ok && s.addr)
+                snprintf(line, sizeof(line), L("目标地址 %016llx · 值 %s"), (unsigned long long)s.addr,
+                         ceShort(s.val, 0).c_str());
+            else
+                snprintf(line, sizeof(line), "%s", L("该金手指没有可解析的目标地址"));
+            addRow(L("目标"), line, std::string(), -1, false, true, false);
+            addRow(L("代码型金手指"), L("值写死在文件里，界面不能直接改数值"), std::string(), -1, false, true, false);
+            if (s.ok && s.addr)
+                addRow(L("转成可调数值项…"), std::string(), std::string(), 4);
+        }
     }
 
-    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos,
-                     HidAnalogStickState analogStickL = {}, HidAnalogStickState analogStickR = {}) override {
-        (void)keysHeld;
-        (void)touchPos;
-        (void)analogStickL;
-        (void)analogStickR;
-        if (keysDown & HidNpadButton_B) {
-            g_ce.message.clear();
-            tsl::changeTo<CheatPickGui>();
-            return true;
+    void onAction(int id) override {
+        Engine& e = Engine::get();
+        int i = resolveEntry(e);
+        if (i < 0 || i >= e.count || i >= (int)e.names.size())
+            return;
+        const std::string ename = e.names[i];
+        if (id == 0) {
+            e.toggle(i, !(e.enabled[i] != 0));
+            tsl::changeTo<CheatEntryGui>();
+            return;
         }
-        return false;
+        const int kind = i < (int)e.kinds.size() ? (int)e.kinds[i] : -1;
+        if (kind == 2 && id >= 100) {
+            const int vi = id - 100;
+            const TnxMeta* tm =
+                (i < (int)e.tnxMeta.size() && e.tnxMeta[i].valid) ? &e.tnxMeta[i] : nullptr;
+            if (!tm || vi < 0 || vi >= (int)tm->values.size())
+                return;
+            const TnxValueMeta& vm = tm->values[vi];
+            int vc = 0, ac = 0, ec = 0, vt = vm.type;
+            bool applied = false;
+            u64 la = 0, bits = vm.defBits;
+            u32 okN = 0, failN = 0;
+            if (e.tnxInfo(i, vc, ac, applied, ec, la, okN, failN) && vi < vc && e.tnxValGet(i, vi, vt, bits)) {
+                // keep bits/type from engine
+            } else {
+                vt = vm.type;
+                bits = vm.defBits;
+            }
+            const int ct = sfTnxCeType(vt);
+            g_ce.cheatEntry = i;
+            g_ce.cheatName = ename;
+            g_ce.cheatValIdx = vi;
+            g_ce.keypadReturn = 0;
+            g_ce.keypadTarget = 5;
+            g_ce.keypadType = ct;
+            g_ce.input = ceInputText(bits, ct);
+            g_ce.keypadTitle = std::string(L("设置数值")) + " · " + vm.name;
+            g_ce.message.clear();
+            g_ce.kpRow = 0;
+            g_ce.kpCol = 0;
+            tsl::changeTo<KeypadGui>();
+            return;
+        }
+        if (id == 1) {
+            std::vector<SfSlot> sl;
+            sfLoadAllSlots(Engine::get().contentTid, sl);
+            size_t a = 0;
+            int b = -1;
+            if (!sfFindInSlots(sl, ename, a, b) || sl[a].blocks[b].g.rows.empty()) {
+                g_ce.message = L("该金手指项已不存在");
+                tsl::changeTo<CheatEntryGui>();
+                return;
+            }
+            const SfRow& rr = sl[a].blocks[b].g.rows.front();
+            g_ce.cheatName = ename;
+            g_ce.keypadReturn = 0;
+            g_ce.keypadTarget = 4;
+            g_ce.keypadType = rr.type;
+            g_ce.input = ceInputText(rr.value, rr.type);
+            g_ce.keypadTitle = std::string(L("设置数值")) + " · " + ename;
+            g_ce.message.clear();
+            g_ce.kpRow = 0;
+            g_ce.kpCol = 0;
+            tsl::changeTo<KeypadGui>();
+        } else if (id == 2) {
+            g_ce.cheatName = ename;
+            g_ce.nameTarget = 3;
+            g_ce.nameText = ename;
+            g_ce.nameRow = 0;
+            g_ce.nameCol = 0;
+            g_ce.message.clear();
+            tsl::changeTo<NameEditorGui>();
+        } else if (id == 3) {
+            g_ce.message.clear();
+            std::string out;
+            if (!ceCustomDelete(ename, out)) {
+                if (g_ce.message.empty())
+                    g_ce.message = L("该金手指项已不存在");
+                tsl::changeTo<CheatEntryGui>();
+                return;
+            }
+            char msg[192];
+            snprintf(msg, sizeof(msg), L("已删除金手指「%s」"), out.c_str());
+            g_ce.message = msg;
+            g_ce.cheatName.clear();
+            g_ce.cheatEntry = -1;
+            tsl::changeTo<ListGui>();
+        } else if (id == 4) {
+            std::string convName = ename + "-CE";
+            if (convName.size() > 40)
+                convName.resize(40);
+            g_ce.cheatEntry = i;
+            g_ce.nameTarget = 4;
+            g_ce.nameText = convName;
+            g_ce.nameRow = 0;
+            g_ce.nameCol = 0;
+            g_ce.message.clear();
+            tsl::changeTo<NameEditorGui>();
+        }
+    }
+
+    void onBack() override {
+        g_ce.message.clear();
+        tsl::changeTo<CheatPickGui>();
     }
 };
-
 // ---------------------------------------------------------------------------
 // v8 CE screens
 // ---------------------------------------------------------------------------
@@ -5921,7 +7300,13 @@ public:
         Engine::get().shutdown();
     }
     void onShow() override {
-        logLine("ovl: show game=%d", Engine::gameRunning() ? 1 : 0);
+        // Force the TalNX2-style panel to the right edge of the screen regardless
+        // of Ultrahand's own right_alignment setting, then re-layout the VI layer
+        // so ult::layerEdge (832) and the layer position match.
+        ult::useRightAlignment = true;
+        tsl::gfx::Renderer::get().updateLayerSize();
+        logLine("ovl: show game=%d right=%d edge=%d", Engine::gameRunning() ? 1 : 0,
+                ult::useRightAlignment ? 1 : 0, (int)ult::layerEdge);
     }
     void onHide() override {
         // v1.1.3 behavior: exit the overlay process on hide and release VI /

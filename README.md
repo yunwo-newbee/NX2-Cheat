@@ -1,18 +1,21 @@
-# NX2-Cheat v1.1.1
+# NX2-Cheat v1.2.0
 
 **English** | [简体中文](README.zh-CN.md)
 
-A standalone in-game cheat overlay for Switch 2: an Ultrahand overlay plus a kaiHEN 1.0.0 plugin that injects a small helper module into any 64-bit game launched through a borrowed host. Previously bundled with SeedFusion, now maintained as a separate project.
+A standalone in-game cheat overlay for Switch 2: an Ultrahand overlay plus a kaiHEN 1.0.0 plugin that injects a small helper module into any 64-bit game launched through a borrowed host.
+
+> **Prerequisite (not included in this repository/release):** NX2-Cheat is only an overlay/plugin/helper set and cannot be opened by itself. You need the Tesla-style overlay environment installed first: **nx-ovlloader** (<https://github.com/ppkantorski/nx-ovlloader>) + **Ultrahand Overlay** (`ovlmenu.ovl`, the Tesla-style overlay menu, <https://github.com/ppkantorski/Ultrahand-Overlay>). Original Tesla-Menu project for reference: <https://github.com/WerWolv/Tesla-Menu>.
 
 ## Supported cheat types
 
-NX2-Cheat supports two kinds of cheat files loaded directly from the SD card, plus live watch/lock configurations created by the built-in Cheat Engine. All entries are grouped by `[Group Name]` in the UI and are **disabled by default**; they only write to memory after you enable them manually.
+NX2-Cheat supports three kinds of cheat files loaded directly from the SD card, plus live watch/lock configurations created by the built-in Cheat Engine. All entries are grouped in the UI and are **disabled by default**; they only write to memory after you enable them manually.
 
 | Type | Path / Source | What is supported |
 | --- | --- | --- |
 | **Atmosphère / Lichii native `.txt`** | `/switch/sfcheat/cheats/<Content TID>/*.txt` (commonly `<BID>.txt`, `cheat_Cheats.txt`) | One hex instruction per line, grouped with `[Group Name]`. Supports common data/pointer instructions: 8/16/32/64-bit memory reads and writes, register load/arithmetic/shift, conditions, loops, and pointer chains (`580F`, `580F1000`, `780F`, `640F`, etc.). Control opcodes such as button conditions and register save/restore are not implemented yet; those entries are marked unsupported. Focused on data/pointer edits; code patches such as `04000000` are not guaranteed to work on Switch 2 execute-only code pages. |
-| **SFCE1 `.sfce`** | `/switch/sfcheat/cheats/<Content TID>/ce-slot1..4.sfce` (any `.sfce` in the same folder is also read; old path `/switch/seedswap/cheats/<Content TID>/` is read-only compatible) | Live configurations saved by the NX2-Cheat / SeedFusion Cheat Engine. Uses an `SFCE1` header, `[Group Name]` sections, and `W\|...` records; supports 10 value types, absolute addresses (`ptr=0`), 1–5 level pointer chains (`ptr=1`), optional lock values (`lock=1`), and label groups. Absolute addresses become invalid on the next launch; use pointer chains for cross-session reuse. |
+| **SFCE1 `.sfce`** | `/switch/sfcheat/cheats/<Content TID>/ce-slot1..4.sfce` (any `.sfce` in the same folder is also read; old path `/switch/seedswap/cheats/<Content TID>/` is read-only compatible) | Live configurations saved by the NX2-Cheat Cheat Engine. Uses an `SFCE1` header, `[Group Name]` sections, and `W\|...` records; supports 10 value types, absolute addresses (`ptr=0`), 1–5 level pointer chains (`ptr=1`), optional lock values (`lock=1`), and label groups. Absolute addresses become invalid on the next launch; use pointer chains for cross-session reuse. |
 | **In-game CE live configuration** | Saved from the Cheat Engine page after scanning, watching, or pointer scanning | Value scanning supports 10 types and multiple comparison modes; watch/lock supports up to 32 items and can be saved as `.sfce` or per-content-TID `watch-<Content TID>.ini`; pointer scan supports depth 1–5 and max offset `0x100`–`0x10000`, returns up to 64 chains, and lets you inspect, add to watch, and save them. |
+| **TalNX2 `.tnx` trainer** | `/switch/sfcheat/cheats/<Content TID>/*.tnx` | Loads TalNX2 trainer files from the same content folder. Trainer groups, on/off entries and numeric values are listed in the popup; editable TNX values can be changed directly from their rounded value pill. |
 
 **Supported value types (shared by SFCE, CE scan, watch, and pointer scan):**
 
@@ -21,8 +24,14 @@ NX2-Cheat supports two kinds of cheat files loaded directly from the SD card, pl
 **Loading rules:**
 
 - Cheats are loaded only from the current **Content TID** folder; there is no fallback to the host TID folder. If the folder is missing, the UI shows “No cheat files” and the log records `found=0 no cheat dir`.
-- `.txt` and `.sfce` files in the same folder are merged in filename order; protocol text budget is about 23 KB, up to 96 entries and 256 SFCE records.
+- `.txt`, `.sfce` and `.tnx` files in the same folder are merged in filename order; protocol text budget is about 128 KB, up to 96 entries and 256 SFCE records.
 - The current helper/overlay supports 64-bit games only; 32-bit games are not supported.
+
+## Popup UI and touch (v1.2.0)
+
+- **TalNX2-style right-side popup**: transparent background, a separate rounded gradient title bar (page title + `B 返回` pill), a large rounded translucent glass panel, horizontal rounded group tabs, rounded cards, right-side value pills / switches, A select and B back; touch tap activates on release and touch drag scrolls.
+- **All Tools subpages stay inside the popup**: CE memory tools (data type, comparison filter, busy page, scan results, result detail), watch & lock (list, detail, value editing), pointer scan (setup, target pick, results, chain detail, busy), Adjust cheat values (entry list, TNX/CE detail, value edit, rename, delete, status), numeric keypad and name editor all use the same popup chrome and right-aligned layer coordinates. No more jumping back to the old full-screen Tesla list.
+- **Fixed touch offset on dynamic-resolution games** (e.g. Monster Hunter Wilds): the overlay fixes the HID touch output range at `1920x1080`, maps it to the `1280x720` layout, and subtracts the right-aligned layer offset (`ult::layerEdge`, 832 logical px) before hit-testing. The popup is forced to the right edge on every show, independent of Ultrahand's `right_alignment` setting.
 
 ## Turning CE results into cheat entries
 
@@ -44,9 +53,9 @@ NX2-Cheat supports two kinds of cheat files loaded directly from the SD card, pl
 | SD card path | Purpose |
 | --- | --- |
 | `/kaihen/plugins/sfcheat/sfcheat.nso` | kaiHEN 1.0.0 plugin. Starts with HEN, calls `henAddGameModules("/switch/sfcheat/attach")`, and injects `core.nso` as an idle subsdk into every 64-bit game (does not write `/kaihen/contents`, consumes no slot files, disappears when the process exits). |
-| `/switch/sfcheat/attach/core.nso` | Memory helper. Once injected into the game process, it attaches via `ldr:ro` and talks to the overlay over the `SfLink` protocol (magic `SFCHEAT1` v2, 1200 bytes) to execute native `.txt` and `.sfce` cheats. |
+| `/switch/sfcheat/attach/core.nso` | Memory helper. Once injected into the game process, it attaches via `ldr:ro` and talks to the overlay over the `SfLink` protocol (magic `SFCHEAT1`) to execute native `.txt`, `.sfce` and TalNX2 `.tnx` cheats. |
 | `/switch/.overlays/sf-cheat.ovl` | Ultrahand overlay (`NX2-Cheat`). Opened in-game to list and toggle cheats for the current content game; when no game is running it only shows “No game running”. |
-| `/switch/sfcheat/cheats/<Content TID>/` | Cheat directory: Atmosphère/Lichii-style `.txt` (e.g. `E0F3CCFAF50065AE.txt`) and `.sfce` (`ce-slot1..4.sfce`). Only this directory is read; the old `/switch/seedswap/cheats/<TID>/` path is read-only compatible. |
+| `/switch/sfcheat/cheats/<Content TID>/` | Cheat directory: Atmosphère/Lichii-style `.txt` (e.g. `E0F3CCFAF50065AE.txt`), `.sfce` (`ce-slot1..4.sfce`) and TalNX2 `.tnx` files. Only this directory is read; the old `/switch/seedswap/cheats/<TID>/` path is read-only compatible. |
 | `/switch/sfcheat/state/active.ini` | Current host → content mapping, format `<Host TID>=<Content TID>`; also reads `active.<Host TID>=<Content TID>` from `/switch/seedswap/state.ini`. |
 | `/switch/sfcheat/state/enabled.ini` | Toggle state (`<Content TID> <sessionId> <lo> <hi>`). |
 | `/switch/sfcheat/cache/sfcheat-<tid>.txt` | Process pid/address cache (`pid addr`) to speed up the next connection. |
@@ -54,14 +63,15 @@ NX2-Cheat supports two kinds of cheat files loaded directly from the SD card, pl
 
 ## Install
 
-1. Extract the release package to the SD card root following the paths above:
-   - `kaihen/plugins/sfcheat/sfcheat.nso`
+1. **Install the Tesla-style overlay environment first (not included in this release)**: [nx-ovlloader](https://github.com/ppkantorski/nx-ovlloader) + [Ultrahand Overlay](https://github.com/ppkantorski/Ultrahand-Overlay) (`ovlmenu.ovl`). NX2-Cheat cannot run without it. The original [Tesla-Menu](https://github.com/WerWolv/Tesla-Menu) project is the upstream reference for the Tesla overlay menu.
+2. Extract the release package to the SD card root. The v1.2.0 zip contains only the updated files:
    - `switch/sfcheat/attach/core.nso`
    - `switch/.overlays/sf-cheat.ovl`
-2. The console must already be running **kaiHEN 1.0.0** (with the `henAddGameModules` plugin API). The `kaiHEN-1.0.0-nx2fork-USB-main-paths.zip` (nx2-flow fork USB dual-main build with `/kaihen/bin/hen/main` and `/kaihen/bin/ro/main`) attached to the SeedFusion release page is that version: <https://github.com/yunwo-newbee/SeedFusion/releases>
-3. Reboot the console and start HEN again (or confirm **NX2-Cheat** appears in Ultrahand's Overlays list).
-4. Put cheat files into `/switch/sfcheat/cheats/<Content TID>/`.
-5. Launch the content game through its host, open **NX2-Cheat** from Ultrahand, confirm it shows “Host / Content / Helper connected”, then toggle entries one by one.
+   Keep `kaihen/plugins/sfcheat/sfcheat.nso` from your v1.1.1+ installation (the plugin is unchanged in v1.2.0).
+3. The console must already be running **kaiHEN 1.0.0** (with the `henAddGameModules` plugin API and its `libkaihen` runtime).
+4. Reboot the console and start HEN again (or confirm **NX2-Cheat** appears in Ultrahand's Overlays list).
+5. Put cheat files into `/switch/sfcheat/cheats/<Content TID>/`.
+6. Launch the content game through its host, open **NX2-Cheat** from Ultrahand, confirm it shows “Host / Content / Helper connected”, then toggle entries one by one.
 
 Uninstall: delete the three files above. After the plugin stops, games launched later will no longer receive `core.nso`; already running games recover when they exit.
 
@@ -84,15 +94,17 @@ Requires devkitPro (devkitA64 + Switch 2 toolchain), libnx, and libounce; the ov
 
 - **plugin**: `cd plugin && make` → `sfcheat.nso` (`KAIHEN` points to the kaiHEN 1.0.0 source tree; link with `-lkaihen_plugin -lounce_core`, then convert with `elf2nso`).
 - **helper**: `cd helper && make` → `build/sfcheat-helper.nso` (rename to `core.nso`); linker script `attach.ld`, entry point `SfHelperInit`.
-- **overlay**: `cd overlay && make ounce` → `sf-cheat.ovl` (with the Ultrahand `ULTR2` signature); `KAIHEN_SRC` in `Makefile` points to the kaiHEN 1.0.0 source tree.
+- **overlay**: `cd overlay && make ounce` → `sf-cheat.ovl` (Switch 2 `SWITCH2 := 1` build with the Ultrahand `ULTR2` signature); `KAIHEN_SRC` in `Makefile` points to the kaiHEN 1.0.0 source tree. Always run `make clean` before `make ounce` so the object files are rebuilt for Switch 2.
 
-## Status (v1.1.1)
+## Status (v1.2.0)
 
-- Reads and executes Atmosphère/Lichii native `.txt` and SFCE1 `.sfce` cheats, with value edits, pointer chains, and per-group toggles.
+- Reads and executes Atmosphère/Lichii native `.txt`, SFCE1 `.sfce`, and TalNX2 `.tnx` cheats, with value edits, pointer chains, and per-group toggles.
+- Main cheat panel and every Tools subpage now use the TalNX2-style right-aligned popup UI; touch coordinates are corrected for right alignment and dynamic-resolution games.
 - Built-in Cheat Engine supports value scanning/rescan/compare for 10 types, up to 32 watch/lock items, 1–5 level pointer scanning (up to 64 chains), and SFCE save/update/delete/group management.
 - CE results can be turned into cheat entries: watch items and pointer chains offer “Add to cheat list…”, and “Adjust cheat values” can re-value, rename or delete CE value entries (entries without an editable number are not listed).
 - The watch list marks stale entries in red and offers “Delete all stale entries”; before a pointer scan it checks whether the target address is still readable, avoiding scans against stale absolute addresses from a previous session.
 - Pointer anchor scanning covers static module memory across the process, including large main modules; it now stops a phase at the end of the valid address space instead of walking 256 TB of unmapped VA, which caused timeouts. Legacy `.sfce` “module index” anchors may still fail to resolve when a game's module table changes (partial compatibility).
+- TalNX2 `.tnx` engine selects the real module base by validating TNX site offsets against candidate bases, skips guard/unmapped pages and the helper's own stack/data during pattern scans, and reports freeze pointer/write failures instead of showing a false success. Detailed `tnxdiag` / `codeio` diagnostics are written to `/switch/sfcheat/logs/overlay.log` when a `.tnx` entry fails or is enabled.
 - Known limitations: 32-bit games are unsupported; `04000000` code patches on Switch 2 execute-only code pages are not guaranteed to work; control opcodes such as button conditions and register save/restore in Atmosphère/Lichii cheats are not implemented. See `docs/CHEAT_GUIDE.md` and `docs/SFCE_FORMAT.md` (currently in Chinese).
 
 ## Credits

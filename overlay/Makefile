@@ -6,6 +6,10 @@ $(error "Please set DEVKITPRO in your environment. export DEVKITPRO=<path to>/de
 endif
 
 TOPDIR ?= $(CURDIR)
+# NX2-Cheat only targets Switch 2 (kaiHEN nx-ovlloader / libounce). Force the
+# ounce build even if "make" is invoked without the explicit "ounce" goal;
+# a Switch 1 build gets an "ULTR" signature and is rejected as incompatible on Switch 2.
+SWITCH2 := 1
 include ${TOPDIR}/lib/libultrahand/ultrahand_rules.mk
 
 TARGET      := sf-cheat
@@ -16,7 +20,7 @@ INCLUDES    := source $(KAIHEN_SRC)/libkaihen/include
 NO_ICON     := 1
 APP_TITLE   := NX2-Cheat
 APP_AUTHOR  := Yunwo
-APP_VERSION := 1.1.1
+APP_VERSION := 1.2.0
 
 include ${TOPDIR}/lib/libultrahand/ultrahand.mk
 
